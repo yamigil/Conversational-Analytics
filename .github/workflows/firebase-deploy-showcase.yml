@@ -13,6 +13,9 @@ jobs:
   build_and_deploy:
     if: github.repository == 'yamigil/Conversational-Analytics'
     runs-on: ubuntu-latest
+    permissions:
+      contents: 'read'
+      id-token: 'write'
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -41,10 +44,11 @@ jobs:
           VITE_RESTRICT_TO_GOOGLE: "false"
           VITE_ALLOWED_DOMAINS: "gmail.com"
 
-      - name: Authenticate to Google Cloud
+      - name: Authenticate to Google Cloud (Keyless WIF)
         uses: google-github-actions/auth@v2
         with:
-          credentials_json: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_GILBERTOS_PROJECT_340619 }}
+          workload_identity_provider: 'projects/1049690543503/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider'
+          service_account: 'demoportal@gilbertos-project-340619.iam.gserviceaccount.com'
 
       - name: Deploy Backend to Cloud Run (Showcase)
         uses: google-github-actions/deploy-cloudrun@v2
@@ -55,11 +59,4 @@ jobs:
           flags: '--allow-unauthenticated --port 8000 --min-instances=1 --set-env-vars RESTRICT_TO_GOOGLE=false,ALLOWED_EMAILS=${{ secrets.ALLOWED_EMAILS }},ALLOWED_DOMAINS=${{ secrets.ALLOWED_DOMAINS }}'
 
       - name: Deploy to Firebase Hosting (Showcase)
-        uses: FirebaseExtended/action-hosting-deploy@v0
-        with:
-          repoToken: ${{ secrets.GITHUB_TOKEN }}
-          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_GILBERTOS_PROJECT_340619 }}
-          projectId: gilbertos-project-340619
-          # Deploy specifically to the showcase hosting site
-          target: showcase
-          channelId: live
+        run: npx --yes firebase-tools deploy --only hosting:showcase --project gilbertos-project-340619

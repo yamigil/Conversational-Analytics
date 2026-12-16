@@ -13,6 +13,9 @@ jobs:
   build_and_deploy:
     if: github.repository == 'yamigil/Conversational-Analytics'
     runs-on: ubuntu-latest
+    permissions:
+      contents: 'read'
+      id-token: 'write'
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -39,19 +42,14 @@ jobs:
           VITE_GA_MEASUREMENT_ID: ${{ secrets.VITE_GA_MEASUREMENT_ID }}
           VITE_MOCK_AUTH: "false"
 
-      - name: Deploy to Firebase Hosting (Corporate)
-        uses: FirebaseExtended/action-hosting-deploy@v0
-        with:
-          repoToken: ${{ secrets.GITHUB_TOKEN }}
-          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_GILBERTOS_PROJECT_340619 }}
-          projectId: gilbertos-project-340619
-          target: corporate
-          channelId: live
-
-      - name: Authenticate to Google Cloud
+      - name: Authenticate to Google Cloud (Keyless WIF)
         uses: google-github-actions/auth@v2
         with:
-          credentials_json: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_GILBERTOS_PROJECT_340619 }}
+          workload_identity_provider: 'projects/1049690543503/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider'
+          service_account: 'demoportal@gilbertos-project-340619.iam.gserviceaccount.com'
+
+      - name: Deploy to Firebase Hosting (Corporate)
+        run: npx --yes firebase-tools deploy --only hosting:corporate --project gilbertos-project-340619
 
       - name: Deploy Backend to Cloud Run
         uses: google-github-actions/deploy-cloudrun@v2

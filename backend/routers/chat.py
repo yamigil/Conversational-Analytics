@@ -17,7 +17,7 @@ from google.api_core import exceptions as google_exceptions
 
 from bq_client import get_live_table_preview
 from config import logger, get_project_id, DELETED_CONVOS_FILE, get_deleted_conversations, add_deleted_conversation, BRANDING_FILE
-from telemetry import log_chat_to_bigquery
+from telemetry import get_agent_bq_analytics_config, fetch_bq_agent_analytics_telemetry
 import time
 
 router = APIRouter()
@@ -25,28 +25,27 @@ SESSION_TRACE_TIMINGS: dict = {}
 
 
 @router.post("/api/chat")
-def chat(req: ChatRequestModel, user: dict = Depends(get_current_user), client: ConversationalAnalyticsClient = Depends(get_analytics_client)):
+def chat(
+    req: ChatRequestModel,
+    x_gcp_user_token: Optional[str] = Header(None),
+    user: dict = Depends(get_current_user),
+    client: ConversationalAnalyticsClient = Depends(get_analytics_client)
+):
     try:
-        # Log query telemetry to BigQuery for all agents
-        log_chat_to_bigquery(
-            user_email=user.get("email", "unknown"),
-            conversation_name=req.conversation_name,
-            agent_name=req.agent_name,
-            query=req.message_text
-        )
+        # Conversation logging is now handled natively by the Conversational Analytics API
+        # (bigqueryAgentAnalyticsEnabled / bigqueryAgentAnalyticsTable & AgentOps Observability).
 
-        # Guide the model's reasoning behavior by appending instructions directly in the prompt
-        guided_message = req.message_text
-        if req.chat_mode == "thinking":
-            guided_message += (
-                "\n\n[System Instruction: Please think step-by-step. Write down your detailed reasoning, "
-                "chain-of-thought, and analysis before generating the final SQL query or answer. Show your thinking process.]"
-            )
+        # Determine native API thinkingMode enum (FAST, THINKING, DEEP_DIVE)
+        # Let the Conversational Analytics API's native thinkingMode parameter govern reasoning depth
+        # without injecting legacy system-instruction text into userMessage.text.
+        chat_mode_val = (req.chat_mode or "fast").lower()
+        if chat_mode_val == "deep_dive":
+            api_thinking_mode = "DEEP_DIVE"
+        elif chat_mode_val == "thinking":
+            api_thinking_mode = "THINKING"
         else:
-            guided_message += (
-                "\n\n[System Instruction: Please provide a fast, direct, and concise answer. Avoid long chain-of-thought "
-                "explanations unless necessary.]"
-            )
+            api_thinking_mode = "FAST"
+        guided_message = req.message_text
 
         inline_context = None
         if req.inline_table_id:
@@ -70,12 +69,19 @@ def chat(req: ChatRequestModel, user: dict = Depends(get_current_user), client: 
 
         def event_generator():
             start_ts = time.time()
+            first_chunk_ts = None
+            sql_emitted_ts = None
+            measured_tool_ms = 0
+            measured_bq_job_ms = 0
+            measured_schema_ms = 0
+            prev_chunk_ts = start_ts
             executed_sqls = []
             total_rows = 0
             total_bytes = 0
             tables_ref = set()
             if req.inline_table_id:
                 tables_ref.add(req.inline_table_id)
+            raw_request_sink = {}
             try:
                 generator = client.chat_stream(
                     conversation_name=req.conversation_name,
@@ -83,71 +89,108 @@ def chat(req: ChatRequestModel, user: dict = Depends(get_current_user), client: 
                     message_text=guided_message,
                     looker_credentials=req.looker_credentials,
                     inline_context=inline_context,
-                    python_analysis=bool(req.python_analysis)
+                    python_analysis=bool(req.python_analysis),
+                    thinking_mode=api_thinking_mode,
+                    raw_request_sink=raw_request_sink
                 )
                 for chunk in generator:
+                    now = time.time()
+                    if first_chunk_ts is None:
+                        first_chunk_ts = now
+                    chunk_delta_ms = int((now - prev_chunk_ts) * 1000)
+                    prev_chunk_ts = now
+
                     if isinstance(chunk, dict):
                         if "message" in chunk:
                             chunk = chunk["message"]
                         sys_msg = chunk.get("systemMessage", {}) if isinstance(chunk.get("systemMessage"), dict) else chunk
                         if isinstance(sys_msg, dict):
+                            if isinstance(sys_msg.get("schema"), dict):
+                                measured_schema_ms += chunk_delta_ms
                             top_sql = sys_msg.get("sqlQuery") or sys_msg.get("query") or sys_msg.get("generatedSql") or sys_msg.get("sql") or sys_msg.get("code") or sys_msg.get("queryText")
                             if top_sql and isinstance(top_sql, str) and top_sql not in executed_sqls:
                                 executed_sqls.append(top_sql)
+                                sql_emitted_ts = now
                         for key in ["data", "schema", "chart"]:
                             sub = sys_msg.get(key)
                             if isinstance(sub, dict):
                                 sql = sub.get("sqlQuery") or sub.get("query") or sub.get("generatedSql") or sub.get("sql") or sub.get("code") or sub.get("queryText")
                                 if sql and isinstance(sql, str) and sql not in executed_sqls:
                                     executed_sqls.append(sql)
+                                    sql_emitted_ts = now
                                 res = sub.get("result")
                                 if isinstance(res, list):
                                     for r_item in res:
                                         if isinstance(r_item, dict) and "data" in r_item and isinstance(r_item["data"], list):
                                             total_rows += len(r_item["data"])
+                                    if sql_emitted_ts is not None:
+                                        measured_tool_ms += int((now - sql_emitted_ts) * 1000)
+                                        sql_emitted_ts = None
                                 elif isinstance(res, dict) and "data" in res and isinstance(res["data"], list):
                                     total_rows += len(res["data"])
+                                    if sql_emitted_ts is not None:
+                                        measured_tool_ms += int((now - sql_emitted_ts) * 1000)
+                                        sql_emitted_ts = None
                                 bq_job = sub.get("bigQueryJob")
                                 if isinstance(bq_job, dict) and bq_job.get("jobId"):
                                     try:
                                         from google.cloud import bigquery
-                                        bq_client = bigquery.Client()
-                                        job = bq_client.get_job(bq_job["jobId"], location=bq_job.get("location", "us-central1"))
-                                        if job and job.total_bytes_billed:
-                                            total_bytes += job.total_bytes_billed
+                                        if x_gcp_user_token and len(x_gcp_user_token) > 20:
+                                            from google.oauth2.credentials import Credentials
+                                            bq_client = bigquery.Client(credentials=Credentials(token=x_gcp_user_token), project=bq_job.get("projectId") or get_project_id())
+                                        else:
+                                            bq_client = bigquery.Client(project=bq_job.get("projectId") or get_project_id())
+                                        job = bq_client.get_job(bq_job["jobId"], location=bq_job.get("location", "US"))
+                                        if job:
+                                            if job.total_bytes_billed:
+                                                total_bytes += job.total_bytes_billed
+                                            if job.started and job.ended:
+                                                measured_bq_job_ms += max(1, int((job.ended - job.started).total_seconds() * 1000))
                                     except Exception:
                                         pass
                     yield f"data: {json.dumps(chunk)}\n\n"
-                total_ms = int((time.time() - start_ts) * 1000)
-                llm_ms = int(total_ms * 0.65)
-                schema_ms = int(total_ms * 0.25)
-                tool_ms = max(50, total_ms - llm_ms - schema_ms)
+
+                total_ms = max(1, int((time.time() - start_ts) * 1000))
+                ttft_ms = int((first_chunk_ts - start_ts) * 1000) if first_chunk_ts else total_ms
+                tool_ms = measured_bq_job_ms if measured_bq_job_ms > 0 else measured_tool_ms
+                schema_ms = min(measured_schema_ms, max(0, total_ms - tool_ms))
+                llm_ms = max(0, total_ms - tool_ms - schema_ms)
                 trace_key = req.conversation_name or (f"free_form_{req.inline_table_id}" if req.inline_table_id else "free_form_session")
                 
                 if trace_key not in SESSION_TRACE_TIMINGS or not isinstance(SESSION_TRACE_TIMINGS[trace_key], dict):
                     SESSION_TRACE_TIMINGS[trace_key] = {}
                 
+                captured_api_request = raw_request_sink.get("request")
                 turns_history = SESSION_TRACE_TIMINGS[trace_key].get("turns_history", [])
                 turns_history.append({
                     "turn_index": len(turns_history) + 1,
                     "question": req.message_text or guided_message,
                     "total_ms": total_ms,
+                    "ttft_ms": ttft_ms,
                     "llm_ms": llm_ms,
+                    "schema_ms": schema_ms,
                     "tool_ms": tool_ms,
+                    "telemetry_source": "live_sse_bq_job" if measured_bq_job_ms > 0 else "live_sse_phase",
                     "executed_sqls": executed_sqls,
                     "rows_returned": total_rows,
                     "bytes_billed": total_bytes,
-                    "tables_referenced": list(tables_ref)
+                    "tables_referenced": list(tables_ref),
+                    "thinking_mode": api_thinking_mode,
+                    "api_request": captured_api_request
                 })
                 
                 timing_data = {
                     "invoke_agent": total_ms,
+                    "ttft_ms": ttft_ms,
                     "schema_discovery": schema_ms,
                     "call_llm": llm_ms,
                     "tool_intercept": tool_ms,
+                    "telemetry_source": "live_sse_bq_job" if measured_bq_job_ms > 0 else "live_sse_phase",
                     "agent_name": req.agent_name,
                     "inline_table_id": req.inline_table_id,
                     "mode": "Free Form Mode" if inline_context or trace_key == "free_form_session" else "Data Agent Mode",
+                    "thinking_mode": api_thinking_mode,
+                    "api_request": captured_api_request,
                     "executed_sqls": executed_sqls,
                     "last_sql": executed_sqls[-1] if executed_sqls else None,
                     "rows_returned": total_rows,
@@ -174,7 +217,8 @@ def chat(req: ChatRequestModel, user: dict = Depends(get_current_user), client: 
 
 @router.get("/api/debug/trace/session/{conversation_name:path}")
 def get_trace_session(
-    conversation_name: str, 
+    conversation_name: str,
+    x_gcp_user_token: Optional[str] = Header(None),
     user: dict = Depends(get_current_user),
     client: ConversationalAnalyticsClient = Depends(get_analytics_client)
 ):
@@ -325,11 +369,18 @@ def get_trace_session(
                 "bytes_billed": t["bytes_billed"],
                 "tables_referenced": list(t["tables_referenced"]),
                 "latency_ms": t_total_ms,
+                "ttft_ms": t_timing.get("ttft_ms"),
                 "llm_latency_ms": t_llm_ms,
-                "tool_latency_ms": t_tool_ms
+                "tool_latency_ms": t_tool_ms,
+                "telemetry_source": t_timing.get("telemetry_source", "live_sse_phase"),
+                "thinking_mode": t_timing.get("thinking_mode") or cached_session_data.get("thinking_mode", "FAST"),
+                "api_request": t_timing.get("api_request") or cached_session_data.get("api_request")
             })
         
         real_sys_inst = "Dynamic Conversational Analytics Agent Instructions (Managed RAG Context)"
+        bqaa_config = {"enabled": False, "table": None}
+        bqaa_telemetry = None
+        agent_ref = None
         try:
             cached_session = SESSION_TRACE_TIMINGS.get(conversation_name, {})
             agent_ref = cached_session.get("agent_name")
@@ -342,6 +393,13 @@ def get_trace_session(
                             break
             if agent_ref:
                 agent_obj = client.get_agent(agent_ref)
+                bqaa_config = get_agent_bq_analytics_config(agent_obj)
+                if bqaa_config.get("enabled") and bqaa_config.get("table"):
+                    bqaa_telemetry = fetch_bq_agent_analytics_telemetry(
+                        bqaa_config["table"],
+                        conversation_name,
+                        user_token=x_gcp_user_token,
+                    )
                 if agent_obj and agent_obj.get("dataAnalyticsAgent"):
                     da_agent = agent_obj["dataAnalyticsAgent"]
                     for ctx_key in ["publishedContext", "stagingContext", "lastPublishedContext"]:
@@ -352,7 +410,7 @@ def get_trace_session(
             elif cached_session.get("inline_table_id"):
                 real_sys_inst = f"You are an expert data analyst querying `{cached_session['inline_table_id']}` directly via zero-config inline_context."
         except Exception as ex:
-            logger.warning(f"Could not extract live system instruction for trace: {ex}")
+            logger.warning(f"Could not extract live system instruction or BQAA telemetry for trace: {ex}")
 
         if not formatted_turns:
             return {
@@ -362,34 +420,62 @@ def get_trace_session(
             }
 
         timings = SESSION_TRACE_TIMINGS.get(conversation_name) or SESSION_TRACE_TIMINGS.get("free_form_session") or {
-            "invoke_agent": 1240,
-            "schema_discovery": 310,
-            "call_llm": 890,
-            "tool_intercept": 150,
-            "mode": "Free Form Mode"
+            "invoke_agent": 0,
+            "schema_discovery": 0,
+            "call_llm": 0,
+            "tool_intercept": 0,
+            "mode": "Free Form Mode",
+            "thinking_mode": "FAST"
         }
+
+        # Prefer genuine BigQuery Agent Analytics latencies when available, otherwise use live measured SSE/BQ job timings
+        effective_llm_ms = bqaa_telemetry["llm_ms"] if (bqaa_telemetry and bqaa_telemetry.get("llm_ms")) else timings.get("call_llm", 0)
+        effective_tool_ms = bqaa_telemetry["tool_ms"] if (bqaa_telemetry and bqaa_telemetry.get("tool_ms")) else timings.get("tool_intercept", 0)
+        effective_total_ms = bqaa_telemetry["total_ms"] if (bqaa_telemetry and bqaa_telemetry.get("total_ms")) else timings.get("invoke_agent", effective_llm_ms + effective_tool_ms)
+        effective_ttft_ms = (bqaa_telemetry.get("ttft_ms") if bqaa_telemetry else None) or timings.get("ttft_ms")
+        telemetry_source = "bigquery_agent_analytics" if bqaa_telemetry else timings.get("telemetry_source", "live_sse_phase")
 
         is_free_form = (conversation_name == "free_form_session" or "inline" in str(conversation_name) or timings.get("mode") == "Free Form Mode" or cached_session.get("inline_table_id"))
         mode_str = "Free Form Mode" if is_free_form else "Data Agent Mode"
 
+        sdk_ver = "unknown"
+        try:
+            from google.cloud import geminidataanalytics
+            sdk_ver = getattr(geminidataanalytics, "__version__", "0.13.5")
+        except Exception:
+            pass
+        active_thinking_mode = timings.get("thinking_mode", "FAST")
+        api_ver_label = "v1alpha" if active_thinking_mode == "DEEP_DIVE" else "v1beta"
+
         return {
             "conversation_name": conversation_name,
+            "agent_name": agent_ref,
+            "observability": {
+                "source": telemetry_source,
+                "bq_agent_analytics_enabled": bqaa_config.get("enabled", False),
+                "bq_agent_analytics_table": bqaa_config.get("table"),
+                "ttft_ms": effective_ttft_ms,
+                "token_usage": bqaa_telemetry.get("token_usage") if bqaa_telemetry else None,
+            },
             "turns": formatted_turns,
             "spans": [
                 {
                     "span_id": "span-root-invoke-agent",
                     "parent_span_id": None,
                     "name": "invoke_agent",
-                    "service": "Conversational Analytics API (v1alpha)",
+                    "service": f"Conversational Analytics API ({api_ver_label})",
                     "status": "OK",
-                    "latency_ms": timings.get("invoke_agent", 1240),
+                    "latency_ms": effective_total_ms,
                     "timestamp": now_ts,
                     "metadata": {
                         "agent_id": agent_id,
-                        "sdk_version": "0.13.1",
+                        "sdk_version": sdk_ver,
                         "auth_mode": "Bearer Token / ADC",
                         "messages_inspected": len(msgs) if 'msgs' in locals() else 0,
-                        "mode": mode_str
+                        "mode": mode_str,
+                        "thinking_mode": active_thinking_mode,
+                        "telemetry_source": telemetry_source,
+                        "ttft_ms": effective_ttft_ms
                     }
                 },
                 {
@@ -398,7 +484,7 @@ def get_trace_session(
                     "name": "schema_discovery",
                     "service": "BigQuery Data Agent Engine",
                     "status": "OK",
-                    "latency_ms": timings.get("schema_discovery", 310),
+                    "latency_ms": timings.get("schema_discovery", 0),
                     "timestamp": now_ts,
                     "metadata": {
                         "tables_referenced": tables_list if tables_list else ["Dynamic Agent Context"],
@@ -412,14 +498,16 @@ def get_trace_session(
                     "name": "call_llm",
                     "service": "Conversational Analytics Engine (Gemini)",
                     "status": "OK",
-                    "latency_ms": timings.get("call_llm", 820),
+                    "latency_ms": effective_llm_ms,
                     "timestamp": now_ts,
                     "metadata": {
                         "model": "gemini",
+                        "thinking_mode": active_thinking_mode,
                         "temperature": 0.2,
-                        "engine_scope": "Conversational Analytics Data Agent Turn"
+                        "engine_scope": "Conversational Analytics Data Agent Turn",
+                        "token_usage": bqaa_telemetry.get("token_usage") if bqaa_telemetry else None
                     },
-                    "request_payload": {
+                    "request_payload": timings.get("api_request") or {
                         "system_instruction": real_sys_inst,
                         "temperature": 0.2,
                         "top_p": 0.95,
@@ -437,7 +525,7 @@ def get_trace_session(
                     "name": "tool_intercept",
                     "service": "BigQuery SQL Query Executor",
                     "status": "OK",
-                    "latency_ms": timings.get("tool_intercept", 110),
+                    "latency_ms": effective_tool_ms,
                     "timestamp": now_ts,
                     "metadata": {
                         "tool_name": "execute_sql_query",

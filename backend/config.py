@@ -3,7 +3,7 @@ import json
 import logging
 from typing import Optional
 
-# Automatically locate and set Google Application Credentials if any service account key file is present in project root
+# Automatically locate and set Google Application Credentials if any valid service account key file is present in project root
 root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if not os.getenv("GOOGLE_APPLICATION_CREDENTIALS") and os.path.exists(root_dir):
     for file in os.listdir(root_dir):
@@ -13,14 +13,36 @@ if not os.getenv("GOOGLE_APPLICATION_CREDENTIALS") and os.path.exists(root_dir):
                 with open(key_path, "r") as f:
                     key_data = json.load(f)
                     if key_data.get("type") == "service_account" and key_data.get("project_id"):
-                        os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = key_path
-                        project_id = key_data["project_id"]
-                        os.environ["GCP_PROJECT_ID"] = project_id
-                        os.environ["GOOGLE_CLOUD_PROJECT"] = project_id
-                        print(f"Auto-configured GCP credentials using key: {key_path}")
-                        break
+                        try:
+                            from google.oauth2 import service_account
+                            from google.auth.transport.requests import Request
+                            test_creds = service_account.Credentials.from_service_account_file(
+                                key_path,
+                                scopes=["https://www.googleapis.com/auth/cloud-platform"]
+                            )
+                            test_creds.refresh(Request())
+                            os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = key_path
+                            project_id = key_data["project_id"]
+                            os.environ["GCP_PROJECT_ID"] = project_id
+                            os.environ["GOOGLE_CLOUD_PROJECT"] = project_id
+                            print(f"Auto-configured valid GCP credentials using key: {key_path}")
+                            break
+                        except Exception as cred_err:
+                            print(f"Warning: Service account key {file} is invalid/revoked ({cred_err}). Skipping and falling back to ADC.")
             except Exception as e:
                 print(f"Warning: Could not inspect json file {key_path} for service account: {e}")
+
+# If no valid service account key was configured, dynamically resolve project from ADC
+if not os.getenv("GCP_PROJECT_ID") or not os.getenv("GOOGLE_CLOUD_PROJECT"):
+    try:
+        import google.auth
+        _, auth_proj = google.auth.default()
+        if auth_proj:
+            os.environ.setdefault("GCP_PROJECT_ID", auth_proj)
+            os.environ.setdefault("GOOGLE_CLOUD_PROJECT", auth_proj)
+            print(f"Auto-configured GCP project from ADC: {auth_proj}")
+    except Exception:
+        pass
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)

@@ -15,7 +15,8 @@ __pycache__/
 .idea/
 *.log
 deleted_conversations.json
-gilbertos-project-*.json
+gilbertos-project-*.json*
+*.bak
 
 # Ignore local Dataform pipeline git project
 pipeline/

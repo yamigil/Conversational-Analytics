@@ -37,14 +37,19 @@ def get_agents(user: dict = Depends(get_current_user), client: ConversationalAna
 
 
 @router.get("/api/agents/{agent_name:path}/schema")
-def get_agent_schema(agent_name: str, user: dict = Depends(get_current_user), client: ConversationalAnalyticsClient = Depends(get_analytics_client)):
+def get_agent_schema(
+    agent_name: str,
+    x_gcp_user_token: Optional[str] = Header(None),
+    user: dict = Depends(get_current_user),
+    client: ConversationalAnalyticsClient = Depends(get_analytics_client)
+):
     try:
         logger.info(f"On-Demand Schema Request received for agent: {agent_name}")
         agent = client.get_agent(agent_name)
         if not agent:
             raise HTTPException(status_code=404, detail=f"Agent '{agent_name}' not found.")
             
-        enriched = enrich_agent_metadata(agent, skip_db_scan=False)
+        enriched = enrich_agent_metadata(agent, skip_db_scan=False, user_token=x_gcp_user_token)
         return enriched
     except Exception as e:
         handle_route_exception(e, "load agent schema details")
@@ -52,20 +57,28 @@ def get_agent_schema(agent_name: str, user: dict = Depends(get_current_user), cl
 
 @router.get("/api/sandbox/explore")
 def explore_sandbox_table(
-    table_id: str = Query(...), 
+    table_id: str = Query(...),
+    x_gcp_user_token: Optional[str] = Header(None),
     user: dict = Depends(get_current_user), 
     client: ConversationalAnalyticsClient = Depends(get_analytics_client)
 ):
     """Dynamically explores an arbitrary BigQuery table in Free Form mode, fetching column schema and AI suggestions."""
     try:
         logger.info(f"Free Form table exploration requested for: {table_id}")
-        parts = table_id.strip().split(".")
+        parts = [p.strip("` ") for p in table_id.strip().split(".")]
         columns = []
-        if len(parts) == 3:
+        if len(parts) == 3 and all(re.match(r'^[a-zA-Z0-9_$-]+$', p) for p in parts):
             try:
-                bq_client = bigquery.Client(project=parts[0])
-                query = f"SELECT column_name, data_type FROM `{parts[0]}.{parts[1]}.INFORMATION_SCHEMA.COLUMNS` WHERE table_name = '{parts[2]}' LIMIT 15"
-                rows = bq_client.query(query).result()
+                if x_gcp_user_token and len(x_gcp_user_token) > 20:
+                    from google.oauth2.credentials import Credentials
+                    bq_client = bigquery.Client(credentials=Credentials(token=x_gcp_user_token), project=parts[0])
+                else:
+                    bq_client = bigquery.Client(project=parts[0])
+                query = f"SELECT column_name, data_type FROM `{parts[0]}.{parts[1]}.INFORMATION_SCHEMA.COLUMNS` WHERE table_name = @table_name LIMIT 15"
+                job_config = bigquery.QueryJobConfig(
+                    query_parameters=[bigquery.ScalarQueryParameter("table_name", "STRING", parts[2])]
+                )
+                rows = bq_client.query(query, job_config=job_config).result(timeout=8.0)
                 columns = [f"{r.column_name} ({r.data_type})" for r in rows]
             except Exception as ex:
                 logger.debug(f"Could not read INFORMATION_SCHEMA for {table_id}: {ex}")
@@ -191,13 +204,18 @@ def get_table_preview(
                         dataset_id = t.get("datasetId")
                         project_id = t.get("projectId")
                         break
+                if not dataset_id:
+                    pg_refs = bq_ref.get("propertyGraphReferences", []) or bq_ref.get("graphReferences", [])
+                    if pg_refs and isinstance(pg_refs[0], dict):
+                        dataset_id = pg_refs[0].get("datasetId")
+                        project_id = pg_refs[0].get("projectId")
                 if dataset_id:
                     break
             
             # If still not found, check graphData from schema discovery!
             if not dataset_id:
                 from schema_discovery import enrich_agent_metadata
-                enriched_agent = enrich_agent_metadata(agent)
+                enriched_agent = enrich_agent_metadata(agent, user_token=x_gcp_user_token)
                 if "graphData" in enriched_agent and enriched_agent["graphData"]:
                     graph_data = enriched_agent["graphData"]
                     if graph_data.get("datasetId"):

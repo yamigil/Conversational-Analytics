@@ -46,6 +46,9 @@ interface GraphVisualizerProps {
     nodes: Omit<Node, "x" | "y">[];
     edges: Edge[];
     nodeSuggestions: Record<string, string[]>;
+    propertyGraphRef?: string | null;
+    schemaStatus?: string;
+    schemaMessage?: string;
   };
   onSelectSuggestion: (question: string) => void;
   brandPrimaryColor?: string;
@@ -53,6 +56,7 @@ interface GraphVisualizerProps {
   brandLogoUrl?: string;
   brandLogoText?: string;
   agentName?: string;
+  agentSuggestions?: string[];
   fetchTablePreview?: (tableName: string, agentName?: string) => Promise<{ columns: string[], rows: any[] }>;
   isGraphAgent?: boolean;
   queriedNodes?: string[];
@@ -231,6 +235,7 @@ export const GraphVisualizer: React.FC<GraphVisualizerProps> = ({
   brandLogoUrl,
   brandLogoText,
   agentName,
+  agentSuggestions = [],
   fetchTablePreview,
   isGraphAgent = true,
   queriedNodes = []
@@ -537,7 +542,14 @@ export const GraphVisualizer: React.FC<GraphVisualizerProps> = ({
         
         {/* Lineage Status Banner */}
         <div className="absolute top-4 left-4 z-20 pointer-events-none flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-slate-950/85 border border-white/10 backdrop-blur-md text-xs shadow-lg">
-          {queriedNodes && queriedNodes.length > 0 ? (
+          {nodes.length === 0 ? (
+            <>
+              <span className="w-2 h-2 rounded-full bg-purple-400 animate-pulse" />
+              <span className="text-slate-300 font-medium">
+                {isGraphAgent ? "Managed Property Graph Connected" : "Dynamic Schema Workspace"}
+              </span>
+            </>
+          ) : queriedNodes && queriedNodes.length > 0 ? (
             <>
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
               <span className="text-slate-300 font-medium">
@@ -569,7 +581,67 @@ export const GraphVisualizer: React.FC<GraphVisualizerProps> = ({
           )}
         </div>
 
+        {/* Informative Empty / Managed Graph State Overlay */}
+        {nodes.length === 0 && (
+          <div className="absolute inset-0 z-10 flex items-center justify-center p-6">
+            <div className="max-w-lg w-full bg-slate-950/85 border border-white/10 rounded-2xl p-6 backdrop-blur-xl shadow-2xl flex flex-col items-center text-center gap-4 animate-fadeIn">
+              <div className={`w-14 h-14 rounded-2xl flex items-center justify-center border shadow-lg ${
+                isGraphAgent
+                  ? "bg-purple-500/15 border-purple-500/30 text-purple-300"
+                  : "bg-sky-500/15 border-sky-500/30 text-sky-300"
+              }`}>
+                {isGraphAgent ? <Network size={26} /> : <Database size={26} />}
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <h4 className="font-heading font-bold text-base text-white tracking-tight">
+                  {isGraphAgent ? "Managed BigQuery Property Graph Connected" : "Ready to Map Your Schema"}
+                </h4>
+                {graphData.propertyGraphRef && (
+                  <span className="mx-auto px-2.5 py-0.5 rounded-md bg-purple-500/15 border border-purple-500/30 text-purple-300 font-mono text-[11px]">
+                    {graphData.propertyGraphRef}
+                  </span>
+                )}
+                <p className="text-xs text-slate-400 leading-relaxed mt-1">
+                  {graphData.schemaMessage || (
+                    isGraphAgent
+                      ? "Direct BigQuery INFORMATION_SCHEMA metadata for this Property Graph isn't readable with the current credentials (common for Google-managed or cross-project sample graphs). The Data Agent can still query this graph normally!"
+                      : "No static tables are pinned yet. Ask a question in the chat to dynamically discover and highlight queried tables here."
+                  )}
+                </p>
+              </div>
+
+              <div className="w-full pt-3 border-t border-white/10 flex flex-col gap-2">
+                <span className="text-[10px] uppercase tracking-wider font-bold text-slate-400 flex items-center justify-center gap-1.5">
+                  <Sparkles size={11} className="text-amber-400" />
+                  Try asking this agent right now
+                </span>
+                <div className="flex flex-col gap-1.5">
+                  {(agentSuggestions && agentSuggestions.length > 0
+                    ? agentSuggestions.slice(0, 3)
+                    : [
+                        "What entities, relationships, and metrics are available in this graph?",
+                        "Show me the top 10 insights across the connected dataset.",
+                        "Summarize recent trends and key performance indicators."
+                      ]
+                  ).map((q, idx) => (
+                    <button
+                      key={idx}
+                      onClick={() => onSelectSuggestion(q)}
+                      className="w-full text-left px-3.5 py-2 rounded-xl bg-white/5 hover:bg-brand-primary/15 border border-white/8 hover:border-brand-primary/40 text-xs text-slate-200 hover:text-white transition flex items-center justify-between gap-2 cursor-pointer"
+                    >
+                      <span className="truncate">{q}</span>
+                      <ChevronRight size={13} className="shrink-0 text-slate-400" />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Floating Pan & Zoom Controls UI */}
+        {nodes.length > 0 && (
         <div className="absolute bottom-4 right-4 flex gap-1.5 z-20">
           <button 
             onClick={(e) => { e.stopPropagation(); setZoom(z => Math.min(z * 1.1, 2.5)); }}
@@ -593,6 +665,7 @@ export const GraphVisualizer: React.FC<GraphVisualizerProps> = ({
             Reset
           </button>
         </div>
+        )}
 
         <svg 
           viewBox="0 -30 800 505" 

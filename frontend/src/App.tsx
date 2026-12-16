@@ -1,14 +1,10 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, lazy, Suspense } from "react";
 import { marked } from "marked";
-import vegaEmbed from "vega-embed";
-import { ResponsiveContainer, BarChart, Bar, LineChart, Line, AreaChart, Area, XAxis, YAxis, Tooltip, CartesianGrid, Legend } from "recharts";
 import { 
   Send, 
   Plus, 
   ChevronDown, 
   ChevronRight,
-  Copy, 
-  Check, 
   ArrowLeft,
   Trash2,
   Network,
@@ -19,961 +15,24 @@ import {
   LogOut,
   Menu,
   X,
-  Upload
+  Upload,
+  Compass
 } from "lucide-react";
 
-import { Dashboard } from "./components/Dashboard";
-import { ArchitectureModal } from "./components/ArchitectureModal";
-import { GraphVisualizer } from "./components/GraphVisualizer";
-import { RightPanel } from "./components/debug/RightPanel";
 import { auth, signInWithGoogle, requestGCPToken } from "./firebase";
 import { authenticatedFetch } from "./utils/api";
-
-// Interfaces
-interface BrandConfig {
-  name: string;
-  primaryColor: string;
-  secondaryColor: string;
-  backgroundColorStart: string;
-  backgroundColorEnd: string;
-  welcomeMessage: string;
-  logoUrl: string;
-  logoText: string;
-  logoSvg?: string;
-  gcpProjectId?: string;
-  gcpLocation?: string;
-}
-
-interface BrandingData {
-  activeBrand: string;
-  brands: Record<string, BrandConfig>;
-}
-
-interface Agent {
-  name: string;
-  displayName?: string;
-  description?: string;
-  createTime?: string;
-  welcomeSubtitle?: string;
-  suggestions?: string[];
-  isGraphAgent?: boolean;
-  graphData?: any;
-  schemaLoaded?: boolean;
-}
-
-interface Conversation {
-  name: string;
-  createTime?: string;
-  lastUsedTime?: string;
-}
-
-
-interface ChatMessage {
-  userMessage?: { text: string };
-  systemMessage?: any; // Contains text, schema, data, chart
-  isStreaming?: boolean;
-}
-
-interface ConfirmModalState {
-  isOpen: boolean;
-  title: string;
-  message: string;
-  onConfirm: () => void;
-  confirmText?: string;
-  cancelText?: string;
-  isDanger?: boolean;
-}
-
-// React Component to Render Vega Charts
-// Markdown bullet normalizer
-const formatMarkdown = (text: string): string => {
-  if (!text) return "";
-  return text.split("\n").map(line => {
-    // Normalize bullets like: •, -, *, + followed by space(s)
-    const match = line.match(/^(\s*)([•\-\*\+])\s+(.*)$/);
-    if (match) {
-      const indent = match[1];
-      const content = match[3];
-      return `${indent}* ${content}`;
-    }
-    return line;
-  }).join("\n");
-};
-
-// Follow-up suggestions resolver based on agent context and branding
-const getAgentSuggestions = (displayName: string, agentId: string, brandKey: string): string[] => {
-  const nameLower = (displayName || "").toLowerCase();
-  const idLower = (agentId || "").toLowerCase();
-  const brandNormalized = brandKey.toLowerCase().replace(/[^a-z0-9]/g, "");
-
-  // 1. If it is a Marketing or GA4 agent
-  if (nameLower.includes("marketing") || idLower.includes("marketing") || nameLower.includes("ga4") || idLower.includes("ga4")) {
-    return [
-      "What are the top 10 best-selling product categories by total sales revenue?",
-      "How does our monthly order volume compare across different countries?",
-      "Can we see the distribution of users by traffic source and country?"
-    ];
-  }
-
-  // 2. If it is a Home Depot custom brand agent
-  if (brandNormalized === "homedepot") {
-    return [
-      "What is the average ROAS for each month in the available data?",
-      "Predict the revenue for the next 3 months based on this historical trend.",
-      "Compare the performance of Google AdWords vs Bing Ads for the peak month of July 2023."
-    ];
-  }
-
-  // 3. If it is a Target custom brand agent
-  if (brandNormalized === "target") {
-    return [
-      "What is the total revenue for each product category this year?",
-      "How many unique visitors did we have each day last week?",
-      "Predict the daily revenue for the next 30 days based on the last year of data."
-    ];
-  }
-
-  // 4. Default Retail / Ecommerce (The Look) suggestions
-  return [
-    "Show me the monthly trend of cost and revenue for this year.",
-    "What are the top 5 brands by number of items sold?",
-    "What is the average order value (AOV) for each month?"
-  ];
-};
-
-// Helper to identify status texts
-const isStatus = (str: string) => {
-  const s = str.trim().toLowerCase();
-  return s.startsWith("analyzing") || 
-         s.startsWith("retrieved context") || 
-         s.startsWith("running") ||
-         s.startsWith("executing") ||
-         s.startsWith("generating visualization");
-};
-
-
-
-
-
-// Groups consecutive system messages between user queries into a single system message using deterministic mathematical temporal partitioning
-const groupConversationalMessages = (rawMessages: ChatMessage[]): ChatMessage[] => {
-  if (!Array.isArray(rawMessages)) return [];
-  const grouped: ChatMessage[] = [];
-  let turnSystemMsgs: any[] = [];
-
-  const flushTurn = () => {
-    if (turnSystemMsgs.length === 0) return;
-
-    const currentSystemMsg: any = {
-      statuses: [],
-      thoughts: [],
-      answer: "",
-      insights: "",
-      suggestions: [],
-      schema: null,
-      data: null,
-      chart: null
-    };
-
-    const narrativeChunks: string[][] = [];
-
-    for (let i = 0; i < turnSystemMsgs.length; i++) {
-      const sys = turnSystemMsgs[i];
-
-      if (sys.error && sys.error.message) {
-        currentSystemMsg.answer = currentSystemMsg.answer
-          ? currentSystemMsg.answer + "\n\n" + sys.error.message
-          : sys.error.message;
-      }
-      if (sys.schema) {
-        currentSystemMsg.schema = { ...(currentSystemMsg.schema || {}), ...sys.schema };
-      }
-      if (sys.data) {
-        currentSystemMsg.data = { ...(currentSystemMsg.data || {}), ...sys.data };
-      }
-      if (sys.chart) {
-        currentSystemMsg.chart = { ...(currentSystemMsg.chart || {}), ...sys.chart };
-      }
-
-      if (sys.text && Array.isArray(sys.text.parts)) {
-        const parts: string[] = sys.text.parts.filter((p: any) => typeof p === 'string' && p.trim().length > 0);
-        if (parts.length === 0) continue;
-
-        // Check if this chunk is strictly a list of follow-up suggestion questions (only if answer text already exists or explicit type)
-        const isExplicitSuggestionType = sys.type === "suggestions" || sys.isSuggestions;
-        const areAllSuggestions = (isExplicitSuggestionType || (narrativeChunks.length > 0 && i === turnSystemMsgs.length - 1)) &&
-          parts.length >= 1 && parts.every((p: string) => {
-            const trimmed = p.trim().replace(/^[0-9]+[\.\)\-]\s*/, ""); // Strip bullet numbers
-            return trimmed.length > 3 &&
-                   trimmed.length < 160 &&
-                   !trimmed.includes('\n\n') &&
-                   !trimmed.toLowerCase().includes('select ') &&
-                   !trimmed.toLowerCase().includes('from ') &&
-                   (trimmed.endsWith('?') || /^(What|Which|Who|How|Can|Show|Find|List|Tell|Why|Where|Give|Explain|Are|Do|Does|Is|Summarize|Compare|Analyze|Describe|Get|Check|View|Identify|Calculate|Determine|Predict|Evaluate|Highlight|Explore|Break|Rank|Display|Present|Plot|Graph|Chart|Estimate|Detail|Provide|Review|Examine|Assess|Trace|Forecast|Investigate|Name|Outline)\b/i.test(trimmed));
-          });
-        if (areAllSuggestions) {
-          currentSystemMsg.suggestions.push(...parts.map((p: string) => p.trim().replace(/^[0-9]+[\.\)\-]\s*/, "")));
-          continue;
-        }
-
-        if (parts.length === 2 && parts[0] && isStatus(parts[0])) {
-          currentSystemMsg.statuses.push(parts[0].trim(), (parts[1] || "").trim());
-          continue;
-        }
-
-        narrativeChunks.push(parts);
-      }
-    }
-
-    // Combine all substantive post-execution narrative chunks into the final user-facing answer.
-    // Only pre-execution intermediate reasoning chunks belong in thoughts.
-    for (let idx = 0; idx < narrativeChunks.length; idx++) {
-      const parts = narrativeChunks[idx];
-      if (!parts || parts.length === 0) continue;
-      const fullText = parts.join("\n\n").trim();
-      const lower = fullText.toLowerCase();
-
-      // Ditch the artificial regex-based thinking box for text responses!
-      // All conversational analytics API text displays directly in the raw response window without ever being folded or trapped!
-      const cleanAnswerText = (parts.length === 2 && parts[0] && parts[1] && !parts[0].startsWith("#") && parts[0].length < 60)
-        ? parts[1].trim()
-        : parts.join("\n\n").trim();
-
-      if (cleanAnswerText.startsWith("### Insights") || cleanAnswerText.startsWith("Insights") || lower.startsWith("**insights**")) {
-        currentSystemMsg.insights = currentSystemMsg.insights ? currentSystemMsg.insights + "\n\n" + cleanAnswerText : cleanAnswerText;
-      } else {
-        currentSystemMsg.answer = currentSystemMsg.answer ? currentSystemMsg.answer + "\n\n" + cleanAnswerText : cleanAnswerText;
-      }
-    }
-
-    // Fallback: if answer is empty but insights exists, display insights as answer
-    if (!currentSystemMsg.answer && currentSystemMsg.insights) {
-      currentSystemMsg.answer = currentSystemMsg.insights;
-    }
-
-    // Critical Shield: if answer is STILL empty but narrative text chunks were streamed, populate answer with narrativeChunks so the response bubble is NEVER blank!
-    if (!currentSystemMsg.answer && narrativeChunks.length > 0) {
-      currentSystemMsg.answer = narrativeChunks.map(parts => parts.join("\n\n")).join("\n\n").trim();
-    }
-
-    const hasContent = Boolean(
-      currentSystemMsg.answer ||
-      currentSystemMsg.insights ||
-      currentSystemMsg.data ||
-      currentSystemMsg.schema ||
-      currentSystemMsg.chart ||
-      currentSystemMsg.statuses.length > 0 ||
-      currentSystemMsg.thoughts.length > 0
-    );
-
-    if (hasContent) {
-      grouped.push({ systemMessage: currentSystemMsg });
-    }
-    turnSystemMsgs = [];
-  };
-
-  for (const msg of rawMessages) {
-    if (msg.userMessage) {
-      flushTurn();
-      grouped.push(msg);
-    } else if (msg.systemMessage) {
-      turnSystemMsgs.push(msg.systemMessage);
-    }
-  }
-  flushTurn();
-
-  return grouped;
-};
-
-
-// Collapsible thinking component
-const MessageThinkingBlock: React.FC<{ 
-  statuses: string[]; 
-  thoughts: { title: string; body: string }[]; 
-  isStreaming?: boolean;
-  tourStep?: number;
-  setTourStep?: (step: number) => void;
-}> = ({ statuses, thoughts, isStreaming, tourStep, setTourStep }) => {
-  const [isOpen, setIsOpen] = useState(false);
-
-  // Inject mock thoughts/statuses during Step 19 & 20 of the walkthrough to guarantee the collapsible panel is visible and interactive!
-  const isTourThinkingStep = tourStep === 19 || tourStep === 20 || tourStep === 21;
-  const displayStatuses = (statuses.length === 0 && isTourThinkingStep)
-    ? ["Analyzing user greeting", "Checking database schemas", "Preparing capabilities response"]
-    : statuses;
-  const displayThoughts = (thoughts.length === 0 && isTourThinkingStep)
-    ? [
-        {
-          title: "Bypassing SQL compilation",
-          body: "The user submitted a conversational capabilities query. Bypassing SQL query compilation to optimize response latency."
-        },
-        {
-          title: "Formulating response",
-          body: "Rendering capabilities overview narrative for the active retail brand dataset."
-        }
-      ]
-    : thoughts;
-
-  // If statuses and thoughts are empty and we are not streaming, do not render
-  if (displayStatuses.length === 0 && displayThoughts.length === 0 && !isStreaming) return null;
-
-  return (
-    <div className="mb-4 flex flex-col gap-2">
-      {/* Header Pill */}
-      <div className="inline-flex items-center gap-3 px-3 py-1.5 bg-slate-950/40 border border-white/6 rounded-xl w-fit backdrop-blur-sm select-none">
-        <div className="flex items-center gap-1.5 text-xs">
-          {/* Sparkle Icon */}
-          <svg viewBox="0 0 24 24" className="w-3.5 h-3.5 text-sky-400 fill-current animate-pulse">
-            <path d="M12,3 C12,7.97 16.03,12 21,12 C16.03,12 12,16.03 12,21 C12,16.03 7.97,12 3,12 C7.97,12 12,7.97 12,3 Z" />
-          </svg>
-          <span className="font-semibold text-slate-300">
-            {isStreaming ? "Thinking..." : "Thought process"}
-          </span>
-        </div>
-        
-        {(displayStatuses.length > 0 || displayThoughts.length > 0 || isTourThinkingStep) && (
-          <button
-            id="show-thinking-btn"
-            onClick={() => {
-              setIsOpen(!isOpen);
-              if (tourStep === 20 && setTourStep) {
-                setTourStep(21);
-              }
-            }}
-            className={`text-[11px] font-semibold text-sky-400 hover:text-sky-300 transition cursor-pointer flex items-center gap-1 select-none border-none bg-transparent p-0 ${tourStep === 20 ? 'tour-highlight px-1.5 py-0.5 rounded bg-sky-400/10' : ''}`}
-          >
-            {isOpen ? "Hide thinking" : "Show thinking"}
-            <ChevronDown size={11} className={`transition-transform duration-200 ${isOpen ? "rotate-180" : ""}`} />
-          </button>
-        )}
-      </div>
-
-      {/* Expanded Content Box */}
-      {isOpen && (displayStatuses.length > 0 || displayThoughts.length > 0 || isTourThinkingStep) && (
-        <div className="p-4 bg-slate-950/30 border border-white/6 rounded-xl flex flex-col gap-4 max-h-[300px] overflow-y-auto text-xs text-slate-300 w-full backdrop-blur-sm">
-          {/* Status steps */}
-          {displayStatuses.length > 0 && (
-            <div className="flex flex-col gap-2">
-              {displayStatuses.map((status, idx) => (
-                <div key={idx} className="flex items-center gap-2 font-medium text-slate-400">
-                  <span className="flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
-                    ✓
-                  </span>
-                  <span>{status}</span>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* Thought process body */}
-          {displayThoughts.length > 0 && (
-            <div className="flex flex-col gap-4 border-t border-white/6 pt-3 mt-1">
-              {displayThoughts.map((t, idx) => (
-                <div key={idx} className="flex flex-col gap-1.5">
-                  <h4 className="font-heading font-semibold text-slate-200">{t.title}</h4>
-                  <div className="markdown-body text-slate-400 max-w-full overflow-x-auto break-words leading-relaxed" dangerouslySetInnerHTML={{ __html: marked.parse(formatMarkdown(t.body)) }} />
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-};
-
-// Lightweight helper to add VS Code-like syntax highlighting to generated SQL statements
-const highlightSQL = (sql: string): React.ReactNode => {
-  if (!sql) return "";
-  
-  const keywords = /\b(SELECT|FROM|WHERE|AND|OR|JOIN|LEFT|RIGHT|INNER|ON|GROUP BY|ORDER BY|LIMIT|HAVING|COUNT|DISTINCT|AS|GRAPH_TABLE|MATCH|COLUMNS|SHORTEST|ANY|ALL|DESC|ASC|IN|USING|BY)\b/gi;
-  
-  // Split by whitespace, punctuation, quotes, or bracket boundaries
-  const tokens = sql.split(/(\s+|,|\.|\(|\)|\[|\]|=|<|>|;|`[^`]*`|'[^']*')/g);
-  
-  return tokens.map((token, idx) => {
-    const trimmed = token.trim();
-    const upperToken = trimmed.toUpperCase();
-    
-    // Check if it's a keyword
-    if (keywords.test(upperToken)) {
-      return (
-        <span key={idx} className="text-pink-500 font-semibold">
-          {token}
-        </span>
-      );
-    }
-    
-    // String literals & backticks (values, table/column references)
-    if (trimmed.startsWith("'") || trimmed.startsWith("`")) {
-      return (
-        <span key={idx} className="text-emerald-400 font-medium">
-          {token}
-        </span>
-      );
-    }
-    
-    // Numbers
-    if (trimmed !== "" && !isNaN(Number(trimmed))) {
-      return (
-        <span key={idx} className="text-amber-400 font-medium">
-          {token}
-        </span>
-      );
-    }
-    
-    // Plain SQL body text
-    return <span key={idx} className="text-slate-200">{token}</span>;
-  });
-};
-
-// SQL widget
-const SqlWidget: React.FC<{ data: any }> = ({ data }) => {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = () => {
-    if (!data.generatedSql) return;
-    navigator.clipboard.writeText(data.generatedSql);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  };
-
-  return (
-    <div className="mt-4 border border-white/6 rounded-lg overflow-hidden bg-slate-950">
-      <div className="bg-white/2 px-4 py-2 border-b border-white/6 flex justify-between items-center text-xs">
-        <span className="font-heading font-medium text-slate-400">Generated SQL Query</span>
-        <button 
-          onClick={handleCopy}
-          className={`flex items-center gap-1.5 transition duration-150 cursor-pointer select-none border-none bg-transparent ${
-            copied ? "text-emerald-400 font-semibold scale-105" : "text-slate-400 hover:text-white"
-          }`}
-        >
-          {copied ? <Check size={13} className="animate-fadeIn" /> : <Copy size={13} />}
-          {copied ? "Copied!" : "Copy SQL"}
-        </button>
-      </div>
-      <pre className="p-4 font-mono text-xs overflow-x-auto whitespace-pre-wrap leading-relaxed">
-        <code>{highlightSQL(data.generatedSql)}</code>
-      </pre>
-    </div>
-  );
-};
-
-// Unified Visualizer widget (Chart + Table tabs)
-interface VisualizerWidgetProps {
-  chart: any;
-  data: any;
-  primaryColorHsl: string;
-}
-
-const VisualizerWidget: React.FC<VisualizerWidgetProps> = ({ chart, data, primaryColorHsl }) => {
-  const [activeTab, setActiveTab] = useState<"chart" | "table">("chart");
-  const [chartType, setChartType] = useState<"bar" | "line" | "area">("bar");
-  const chartRef = useRef<HTMLDivElement>(null);
-
-  const getTableData = () => {
-    if (data?.result?.data) {
-      const rows = data.result.data;
-      const headers = data?.result?.schema?.fields 
-        ? data.result.schema.fields.map((f: any) => f.name)
-        : (Array.isArray(rows) && rows.length > 0 ? Object.keys(rows[0]) : []);
-      return { headers, rows };
-    }
-
-    const vegaConfig = chart?.result?.vegaConfig;
-    if (vegaConfig) {
-      let values = vegaConfig.data?.values;
-      if (!values && vegaConfig.data?.name && vegaConfig.datasets) {
-        values = vegaConfig.datasets[vegaConfig.data.name];
-      }
-      if (Array.isArray(values) && values.length > 0) {
-        return {
-          headers: Object.keys(values[0]),
-          rows: values
-        };
-      }
-    }
-    return null;
-  };
-
-  const tableData = getTableData();
-
-  const getChartFields = () => {
-    if (!tableData || !tableData.rows || tableData.rows.length === 0) return null;
-    const firstRow = tableData.rows[0];
-    const keys = Object.keys(firstRow);
-    if (tableData.rows.length > 250 || keys.length > 15) return null;
-
-    const isNum = (val: any) => typeof val === "number" || (typeof val === "string" && !isNaN(Number(val)) && val.trim() !== "");
-    const nominalFields = keys.filter(k => !isNum(firstRow[k]));
-    const quantitativeFields = keys.filter(k => isNum(firstRow[k]));
-
-    let nominalField = "";
-    for (const nf of nominalFields) {
-      const uniqueVals = new Set(tableData.rows.map((r: any) => String(r[nf] || ""))).size;
-      if (uniqueVals > 1) {
-        nominalField = nf;
-        break;
-      }
-    }
-    if (!nominalField) nominalField = nominalFields[0] || (keys.length >= 2 ? keys[0] : "");
-
-    // Shield against high-cardinality individual entity reports (like lists of 10+ customer names/phones/emails)
-    const isIdentifierCol = (col: string) => {
-      const c = col.toLowerCase();
-      return c.includes("name") || c.includes("phone") || c.includes("email") || c.includes("id") || c.includes("vin") || c.includes("address") || c.includes("uuid") || c.includes("customer");
-    };
-    if (tableData.rows.length > 10 && isIdentifierCol(nominalField)) {
-      return null;
-    }
-
-    let seriesField = "";
-    for (const nf of nominalFields) {
-      if (nf !== nominalField && !isIdentifierCol(nf)) {
-        const uniqueVals = new Set(tableData.rows.map((r: any) => String(r[nf] || ""))).size;
-        // Multi-series charting only makes visual sense for low-cardinality grouping categories (<= 7 series)
-        if (uniqueVals > 1 && uniqueVals <= 7) {
-          seriesField = nf;
-          break;
-        }
-      }
-    }
-
-    const isBadMetricCol = (col: string) => {
-      const c = col.toLowerCase();
-      return c.includes("year") || c.includes("id") || c.includes("vin") || c.includes("phone") || c.includes("zip") || c.includes("date") || c.includes("number");
-    };
-    const validQuantFields = quantitativeFields.filter(k => !isBadMetricCol(k));
-    let quantitativeField = validQuantFields[0] || quantitativeFields[0] || (keys.length >= 2 ? keys[1] : "");
-
-    if (nominalField && quantitativeField) {
-      const avgLen = tableData.rows.reduce((acc: number, r: any) => acc + String(r[nominalField] || "").length, 0) / tableData.rows.length;
-      if (avgLen > 35) return null;
-
-      let rowsForChart: any[] = [];
-      let seriesNames: string[] = [];
-
-      if (seriesField) {
-        const pivotedMap = new Map<string, any>();
-        const sNamesSet = new Set<string>();
-        for (const r of tableData.rows.slice(0, 150)) {
-          const xVal = String(r[nominalField] || "");
-          const sVal = String(r[seriesField] || "Value");
-          sNamesSet.add(sVal);
-          if (!pivotedMap.has(xVal)) {
-            pivotedMap.set(xVal, { [nominalField]: xVal });
-          }
-          pivotedMap.get(xVal)[sVal] = Number(r[quantitativeField]) || 0;
-        }
-        rowsForChart = Array.from(pivotedMap.values());
-        seriesNames = Array.from(sNamesSet);
-      } else {
-        rowsForChart = tableData.rows.slice(0, 50).map((r: any) => {
-          const rowObj: any = { ...r };
-          for (const qf of quantitativeFields) {
-            rowObj[qf] = Number(r[qf]) || 0;
-          }
-          return rowObj;
-        });
-        seriesNames = [quantitativeField];
-      }
-
-      if (!seriesField) {
-        const uniqueX = new Set(rowsForChart.map((r: any) => String(r[nominalField] || ""))).size;
-        if (uniqueX < rowsForChart.length || rowsForChart.length > 15) {
-          return null;
-        }
-      }
-
-      return { nominalField, quantitativeField, seriesField, seriesNames, rows: rowsForChart };
-    }
-    return null;
-  };
-
-  const chartFields = getChartFields();
-
-  const isIdentifierReport = () => {
-    if (!tableData || !tableData.rows || tableData.rows.length <= 10) return false;
-    const firstRow = tableData.rows[0];
-    const keys = Object.keys(firstRow);
-    return keys.some(k => {
-      const c = k.toLowerCase();
-      return c.includes("name") || c.includes("phone") || c.includes("email") || c.includes("id") || c.includes("vin") || c.includes("address") || c.includes("uuid") || c.includes("customer");
-    });
-  };
-
-  const getEffectiveVegaConfig = () => {
-    if (isIdentifierReport()) return null;
-    if (chart?.result?.vegaConfig) return chart.result.vegaConfig;
-    if (chartFields) return null; // Use Recharts instead for clean tabular data
-    return null;
-  };
-
-  const effectiveVegaConfig = getEffectiveVegaConfig();
-  const hasChart = !!chartFields || !!effectiveVegaConfig;
-  const hasData = !!tableData;
-
-  useEffect(() => {
-    if (!hasChart && hasData) {
-      setActiveTab("table");
-    } else if (hasChart) {
-      setActiveTab("chart");
-    }
-  }, [hasChart, hasData]);
-
-  useEffect(() => {
-    if (activeTab !== "chart" || !chartRef.current || !effectiveVegaConfig) return;
-
-    const element = chartRef.current;
-    
-    const getHexColorFromHsl = (hslString: string) => {
-      if (!hslString) return "#4285F4";
-      const parts = hslString.split(" ");
-      if (parts.length < 3) return "#4285F4";
-      
-      const h = parseInt(parts[0]);
-      const s = parseInt(parts[1].replace("%", "")) / 100;
-      const l = parseInt(parts[2].replace("%", "")) / 100;
-
-      const a = s * Math.min(l, 1 - l);
-      const f = (n: number) => {
-        const k = (n + h / 30) % 12;
-        const color = l - a * Math.max(Math.min(k - 3, 9 - k, 1), -1);
-        return Math.round(255 * color).toString(16).padStart(2, "0");
-      };
-      return `#${f(0)}${f(8)}${f(4)}`;
-    };
-
-    const runEmbed = async () => {
-      try {
-        const vegaSpec = JSON.parse(JSON.stringify(effectiveVegaConfig));
-        const hexColor = getHexColorFromHsl(primaryColorHsl);
-        
-        vegaSpec.width = "container";
-        vegaSpec.autosize = { type: "fit-x", contains: "padding" };
-        
-        if (vegaSpec.config && vegaSpec.config.range) {
-          vegaSpec.config.range.category = [hexColor, "#10b981", "#f59e0b", "#ef4444", "#8b5cf6"];
-        }
-
-        await vegaEmbed(element, vegaSpec, {
-          actions: false,
-          theme: "dark"
-        });
-      } catch (err) {
-        console.error("Vega rendering error:", err);
-      }
-    };
-
-    runEmbed();
-  }, [activeTab, effectiveVegaConfig, primaryColorHsl]);
-
-  if (!hasChart && !hasData) return null;
-
-  return (
-    <div className="w-full flex flex-col mt-4 bg-slate-900/40 border border-white/6 rounded-2xl overflow-hidden shadow-lg">
-      <div className="px-5 py-3 bg-white/2 border-b border-white/6 flex justify-between items-center">
-        <span className="text-xs font-semibold text-slate-400">
-          {hasChart ? (chartFields ? `${chartFields.quantitativeField} by ${chartFields.nominalField}` : chart?.result?.vegaConfig?.title || effectiveVegaConfig?.title || "Data Insights") : "Data Grid"}
-        </span>
-        <div className="flex items-center gap-2">
-          {tableData && tableData.rows && tableData.rows.length > 0 && (
-            <button
-              onClick={() => {
-                const csvContent = "data:text/csv;charset=utf-8," + 
-                  [tableData.headers.join(","), ...tableData.rows.map((row: any) => tableData.headers.map((h: string) => `"${String(row[h] !== undefined ? row[h] : "").replace(/"/g, '""')}"`).join(","))].join("\n");
-                const encodedUri = encodeURI(csvContent);
-                const link = document.createElement("a");
-                link.setAttribute("href", encodedUri);
-                link.setAttribute("download", "bigquery_export.csv");
-                document.body.appendChild(link);
-                link.click();
-                document.body.removeChild(link);
-              }}
-              className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border border-white/6 transition flex items-center gap-1.5 cursor-pointer shadow-sm"
-              title="Download results as CSV"
-            >
-              📥 CSV
-            </button>
-          )}
-          {chartFields && activeTab === "chart" && (
-            <div className="flex gap-1 p-0.5 bg-slate-950/60 rounded-lg border border-white/6 mr-1">
-              <button
-                onClick={() => setChartType("bar")}
-                className={`px-2 py-0.5 text-[10px] font-medium rounded transition ${chartType === "bar" ? "bg-brand-primary text-white shadow-sm" : "text-slate-400 hover:text-white"}`}
-                title="Bar Chart"
-              >
-                📊 Bar
-              </button>
-              <button
-                onClick={() => setChartType("line")}
-                className={`px-2 py-0.5 text-[10px] font-medium rounded transition ${chartType === "line" ? "bg-brand-primary text-white shadow-sm" : "text-slate-400 hover:text-white"}`}
-                title="Line Chart"
-              >
-                📈 Line
-              </button>
-              <button
-                onClick={() => setChartType("area")}
-                className={`px-2 py-0.5 text-[10px] font-medium rounded transition ${chartType === "area" ? "bg-brand-primary text-white shadow-sm" : "text-slate-400 hover:text-white"}`}
-                title="Area Chart"
-              >
-                📉 Area
-              </button>
-            </div>
-          )}
-          {hasChart && hasData && (
-            <div className="flex gap-1.5 p-0.5 bg-slate-950/60 rounded-lg border border-white/6">
-              <button
-                onClick={() => setActiveTab("chart")}
-                className={`px-3 py-1 text-xs font-medium rounded-md transition select-none cursor-pointer ${
-                  activeTab === "chart"
-                    ? "bg-brand-primary text-white shadow-sm"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                Chart
-              </button>
-              <button
-                onClick={() => setActiveTab("table")}
-                className={`px-3 py-1 text-xs font-medium rounded-md transition select-none cursor-pointer ${
-                  activeTab === "table"
-                    ? "bg-brand-primary text-white shadow-sm"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                Table
-              </button>
-            </div>
-          )}
-        </div>
-      </div>
-
-      <div className="p-5">
-        {activeTab === "chart" && hasChart && (
-          chartFields ? (
-            <div className="w-full h-80 pt-4 pb-2 px-2 bg-transparent animate-scaleIn">
-              <ResponsiveContainer width="100%" height="100%">
-                {chartType === "bar" ? (
-                  <BarChart data={chartFields.rows} margin={{ top: 10, right: 30, left: 15, bottom: 55 }}>
-                    <defs>
-                      <linearGradient id="barGradient" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor="#8b5cf6" stopOpacity={0.95}/>
-                        <stop offset="100%" stopColor="#3b82f6" stopOpacity={0.5}/>
-                      </linearGradient>
-                    </defs>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#334155" opacity={0.3} vertical={false} />
-                    <XAxis 
-                      dataKey={chartFields.nominalField} 
-                      stroke="#94a3b8" 
-                      fontSize={11} 
-                      tickLine={false} 
-                      axisLine={{ stroke: '#475569' }}
-                      angle={-20}
-                      textAnchor="end"
-                      interval={0}
-                      tickFormatter={(val: any) => typeof val === 'string' && val.length > 18 ? val.substring(0, 16) + '...' : val}
-                    />
-                    <YAxis stroke="#94a3b8" fontSize={11} tickLine={false} axisLine={false} />
-                    <Tooltip 
-                      contentStyle={{ backgroundColor: 'rgba(15, 23, 42, 0.95)', borderColor: 'rgba(255, 255, 255, 0.1)', borderRadius: '12px', fontSize: '12px', color: '#f8fafc', backdropFilter: 'blur(8px)', boxShadow: '0 10px 15px -3px rgba(0, 0, 0, 0.5)' }}
-                      itemStyle={{ color: '#60a5fa', fontWeight: 600 }}
-                      cursor={{ fill: 'rgba(255, 255, 255, 0.04)' }}
-                    />
-                    {chartFields.seriesNames.length > 1 ? (
-                      <>
-                        <Legend wrapperStyle={{ fontSize: '11px', paddingBottom: '8px' }} />
-                        {chartFields.seriesNames.map((sName: string, idx: number) => (
-                          <Bar key={sName} dataKey={sName} fill={["#8b5cf6", "#3b82f6", "#10b981", "#f59e0b", "#ec4899", "#06b6d4", "#a855f7"][idx % 7]} radius={[4, 4, 0, 0]} animationDuration={800} />
-                        ))}
-                      </>
-                    ) : (
-                      <Bar dataKey={chartFields.quantitativeField} fill="url(#barGradient)" radius={[6, 6, 0, 0]} animationDuration={800} />
-                    )}
-                  </BarChart>
-                ) : chartType === "line" ? (
-                  <LineChart data={chartFields.rows} margin={{ top: 10, right: 30, left: 15, bottom: 55 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#334155" opacity={0.3} vertical={false} />
-                    <XAxis 
-                      dataKey={chartFields.nominalField} 
-                      stroke="#94a3b8" 
-                      fontSize={11} 
-                      tickLine={false} 
-                      axisLine={{ stroke: '#475569' }}
-                      angle={-20}
-                      textAnchor="end"
-                      interval={0}
-                      tickFormatter={(val: any) => typeof val === 'string' && val.length > 18 ? val.substring(0, 16) + '...' : val}
-                    />
-                    <YAxis stroke="#94a3b8" fontSize={11} tickLine={false} axisLine={false} />
-                    <Tooltip 
-                      contentStyle={{ backgroundColor: 'rgba(15, 23, 42, 0.95)', borderColor: 'rgba(255, 255, 255, 0.1)', borderRadius: '12px', fontSize: '12px', color: '#f8fafc', backdropFilter: 'blur(8px)' }}
-                      itemStyle={{ color: '#60a5fa', fontWeight: 600 }}
-                    />
-                    {chartFields.seriesNames.length > 1 ? (
-                      <>
-                        <Legend wrapperStyle={{ fontSize: '11px', paddingBottom: '8px' }} />
-                        {chartFields.seriesNames.map((sName: string, idx: number) => (
-                          <Line key={sName} type="monotone" dataKey={sName} stroke={["#8b5cf6", "#3b82f6", "#10b981", "#f59e0b", "#ec4899", "#06b6d4", "#a855f7"][idx % 7]} strokeWidth={3} dot={{ r: 4 }} activeDot={{ r: 7 }} animationDuration={800} />
-                        ))}
-                      </>
-                    ) : (
-                      <Line type="monotone" dataKey={chartFields.quantitativeField} stroke="#60a5fa" strokeWidth={3} dot={{ fill: '#8b5cf6', strokeWidth: 2, r: 5 }} activeDot={{ r: 8, fill: '#3b82f6' }} animationDuration={800} />
-                    )}
-                  </LineChart>
-                ) : (
-                  <AreaChart data={chartFields.rows} margin={{ top: 10, right: 30, left: 15, bottom: 55 }}>
-                    <defs>
-                      <linearGradient id="areaGradient" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor="#60a5fa" stopOpacity={0.7}/>
-                        <stop offset="100%" stopColor="#3b82f6" stopOpacity={0.05}/>
-                      </linearGradient>
-                    </defs>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#334155" opacity={0.3} vertical={false} />
-                    <XAxis 
-                      dataKey={chartFields.nominalField} 
-                      stroke="#94a3b8" 
-                      fontSize={11} 
-                      tickLine={false} 
-                      axisLine={{ stroke: '#475569' }}
-                      angle={-20}
-                      textAnchor="end"
-                      interval={0}
-                      tickFormatter={(val: any) => typeof val === 'string' && val.length > 18 ? val.substring(0, 16) + '...' : val}
-                    />
-                    <YAxis stroke="#94a3b8" fontSize={11} tickLine={false} axisLine={false} />
-                    <Tooltip 
-                      contentStyle={{ backgroundColor: 'rgba(15, 23, 42, 0.95)', borderColor: 'rgba(255, 255, 255, 0.1)', borderRadius: '12px', fontSize: '12px', color: '#f8fafc', backdropFilter: 'blur(8px)' }}
-                      itemStyle={{ color: '#60a5fa', fontWeight: 600 }}
-                    />
-                    {chartFields.seriesNames.length > 1 ? (
-                      <>
-                        <Legend wrapperStyle={{ fontSize: '11px', paddingBottom: '8px' }} />
-                        {chartFields.seriesNames.map((sName: string, idx: number) => (
-                          <Area key={sName} type="monotone" dataKey={sName} stroke={["#8b5cf6", "#3b82f6", "#10b981", "#f59e0b", "#ec4899", "#06b6d4", "#a855f7"][idx % 7]} fill={["#8b5cf6", "#3b82f6", "#10b981", "#f59e0b", "#ec4899", "#06b6d4", "#a855f7"][idx % 7]} fillOpacity={0.3} strokeWidth={2} animationDuration={800} />
-                        ))}
-                      </>
-                    ) : (
-                      <Area type="monotone" dataKey={chartFields.quantitativeField} stroke="#3b82f6" strokeWidth={2.5} fill="url(#areaGradient)" animationDuration={800} />
-                    )}
-                  </AreaChart>
-                )}
-              </ResponsiveContainer>
-            </div>
-          ) : (
-            <div ref={chartRef} className="w-full overflow-x-auto bg-transparent animate-scaleIn"></div>
-          )
-        )}
-
-        {activeTab === "table" && tableData && (
-          <div className="overflow-x-auto max-h-64 rounded-xl border border-white/6 bg-slate-950/30">
-            <table className="w-full border-collapse text-xs text-left">
-              <thead>
-                <tr className="bg-white/3 border-b border-white/6 text-slate-400 font-semibold">
-                  {tableData.headers.map((h: string, idx: number) => (
-                    <th key={idx} className="px-4 py-2.5 whitespace-nowrap">{h}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {tableData.rows.map((row: any, rIdx: number) => (
-                  <tr 
-                    key={rIdx} 
-                    className="hover:bg-white/2 border-b border-white/3 text-slate-300 animate-row-slide"
-                    style={{ animationDelay: `${Math.min(rIdx * 0.04, 0.8)}s` }}
-                  >
-                    {tableData.headers.map((h: string, fIdx: number) => (
-                      <td key={fIdx} className="px-4 py-2.5 whitespace-nowrap">
-                        {row[h] !== undefined ? String(row[h]) : "-"}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-};
-
-// Authenticated fetch wrapper that automatically injects the Firebase ID Token
-
-
-interface CustomSelectProps {
-  value: string;
-  onChange: (value: string) => void;
-  options: { value: string; label: string }[];
-  placeholder?: string;
-  disabled?: boolean;
-}
-
-const CustomSelect: React.FC<CustomSelectProps> = ({ value, onChange, options, placeholder = "Select...", disabled = false }) => {
-  const [isOpen, setIsOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
-
-  const selectedOption = options.find(opt => opt.value === value);
-
-  useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setIsOpen(false);
-      }
-    };
-    document.addEventListener("click", handleClickOutside);
-    return () => document.removeEventListener("click", handleClickOutside);
-  }, []);
-
-  return (
-    <div ref={containerRef} className="relative w-full">
-      <button
-        type="button"
-        disabled={disabled}
-        onClick={() => setIsOpen(!isOpen)}
-        className="w-full flex items-center justify-between py-2.5 px-4 bg-slate-950/40 border border-white/6 hover:border-white/12 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl text-sm text-slate-200 focus:border-brand-primary outline-none cursor-pointer transition"
-      >
-        <span className={selectedOption ? "text-slate-200 font-medium" : "text-slate-500 font-medium"}>
-          {selectedOption ? selectedOption.label : placeholder}
-        </span>
-        <ChevronDown className={`text-slate-400 transition-transform duration-200 shrink-0 ml-2 ${isOpen ? 'rotate-180' : ''}`} size={16} />
-      </button>
-
-      {isOpen && (
-        <div className="absolute left-0 right-0 mt-1.5 z-[200] max-h-60 overflow-y-auto bg-slate-900/95 backdrop-blur-md border border-white/10 rounded-2xl shadow-xl shadow-black/80 p-1.5 animate-fadeIn">
-          {options.map((opt, idx) => (
-            <button
-              key={idx}
-              type="button"
-              onClick={() => {
-                onChange(opt.value);
-                setIsOpen(false);
-              }}
-              className={`w-full text-left px-3.5 py-2 text-xs rounded-xl transition flex items-center justify-between ${
-                opt.value === value 
-                  ? 'bg-brand-primary/10 text-brand-primary font-semibold' 
-                  : 'text-slate-300 hover:text-white hover:bg-white/5 font-medium'
-              }`}
-            >
-              <span>{opt.label}</span>
-              {opt.value === value && <Check size={12} className="text-brand-primary shrink-0" />}
-            </button>
-          ))}
-          {options.length === 0 && (
-            <div className="px-3.5 py-2 text-xs text-slate-500 font-medium italic">
-              No options available
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-};
-
-// Helper to strip the hidden system instruction suffix from user messages before rendering them in the UI
-const cleanUserMessage = (text: string | undefined): string => {
-  if (!text) return "";
-  return text.replace(/\n\n\[System Instruction: .*?\]/g, "");
-};
+import type { BrandConfig, BrandingData, Agent, Conversation, ChatMessage, ConfirmModalState } from "./types/app";
+import { formatMarkdown, getAgentSuggestions, groupConversationalMessages, cleanUserMessage } from "./utils/messageParser";
+import { MessageThinkingBlock } from "./components/chat/MessageThinkingBlock";
+import { SqlWidget } from "./components/chat/SqlCodeBlock";
+import { CustomSelect } from "./components/ui/CustomSelect";
+
+// Code-split heavy charting, graph, inspector, and modal bundles for fast initial load
+const VisualizerWidget = lazy(() => import("./components/charts/VisualizerWidget"));
+const SchemaDrawer = lazy(() => import("./components/schema/SchemaDrawer"));
+const Dashboard = lazy(() => import("./components/Dashboard").then(m => ({ default: m.Dashboard })));
+const ArchitectureModal = lazy(() => import("./components/ArchitectureModal").then(m => ({ default: m.ArchitectureModal })));
+const RightPanel = lazy(() => import("./components/debug/RightPanel").then(m => ({ default: m.RightPanel })));
 
 // Main App Component
 const App: React.FC = () => {
@@ -1261,7 +320,7 @@ const App: React.FC = () => {
   const [credentialsMode, setCredentialsMode] = useState<"service_account" | "user_sso">(
     (localStorage.getItem("gcp_credentials_mode") as any) || "service_account"
   );
-  const [chatMode, setChatMode] = useState<"fast" | "thinking">("fast");
+  const [chatMode, setChatMode] = useState<"fast" | "thinking" | "deep_dive">("fast");
   const [showChatModeDropdown, setShowChatModeDropdown] = useState(false);
   const [showConnDropdown, setShowConnDropdown] = useState(false);
   const [deletingConvoName, setDeletingConvoName] = useState<string | null>(null);
@@ -3403,29 +2462,31 @@ const App: React.FC = () => {
       {/* -------------------- MAIN WORKSPACE -------------------- */}
       <main className="flex-1 flex flex-col h-full min-w-0 overflow-hidden">
         {currentPage === "home" && (
-          <Dashboard 
-            activeBrand={activeBrand} 
-            renderLogoSvg={() => renderLogoSvg(appActiveBrandKey)} 
-            onNavigate={(page) => {
-              setCurrentPage(page);
-              if (page === "chat") {
-                setSelectedConvo("");
-                setMessages([]);
-                if (tourStep === 7 || tourStep === 8) {
-                  setTourStep(9);
+          <Suspense fallback={<div className="flex-1 flex items-center justify-center"><Loader2 size={28} className="animate-spin text-brand-primary" /></div>}>
+            <Dashboard 
+              activeBrand={activeBrand} 
+              renderLogoSvg={() => renderLogoSvg(appActiveBrandKey)} 
+              onNavigate={(page) => {
+                setCurrentPage(page);
+                if (page === "chat") {
+                  setSelectedConvo("");
+                  setMessages([]);
+                  if (tourStep === 7 || tourStep === 8) {
+                    setTourStep(9);
+                  }
                 }
-              }
-            }} 
-            conversations={conversations}
-            onSelectConversation={(convoName) => {
-              handleConvoClick(convoName);
-              setCurrentPage("chat");
-              if (tourStep === 7) {
-                setTourStep(9); // Skip Step 8 (Launch Chat) and go directly to Step 9!
-              }
-            }}
-            tourStep={tourStep}
-          />
+              }} 
+              conversations={conversations}
+              onSelectConversation={(convoName) => {
+                handleConvoClick(convoName);
+                setCurrentPage("chat");
+                if (tourStep === 7) {
+                  setTourStep(9); // Skip Step 8 (Launch Chat) and go directly to Step 9!
+                }
+              }}
+              tourStep={tourStep}
+            />
+          </Suspense>
         )}
 
 
@@ -3475,325 +2536,34 @@ const App: React.FC = () => {
               );
             })()}
             
-            {/* Collapsible Schema Drawer */}
-            {(() => {
-              const activeAgentObj = agents.find(a => a.name === selectedAgent);
-              if (isSchemaExpanded) {
-                if (loadingAgentSchema) {
-                  return (
-                    <div id="schema-drawer-container" className="w-full flex-1 bg-slate-950/40 backdrop-blur-md py-12 px-6 overflow-hidden flex flex-col items-center justify-center min-h-[340px] border-b border-white/6 select-none">
-                      <div className="relative w-28 h-28 flex items-center justify-center mb-6">
-                        {/* Shimmer glowing background ring */}
-                        <div className="absolute inset-0 rounded-full border border-brand-primary/25 bg-brand-primary/5 animate-ping opacity-75" style={{ animationDuration: '2.5s' }} />
-                        <div className="absolute inset-4 rounded-full border border-white/10 bg-slate-950/80 backdrop-blur-md flex items-center justify-center shadow-xl shadow-brand-primary/5">
-                          {/* Pulsing Central Network Icon */}
-                          <Network className="text-brand-primary animate-pulse" size={32} />
-                        </div>
-                        {/* Small orbiting node dots */}
-                        <div className="absolute w-2.5 h-2.5 rounded-full bg-amber-500 animate-bounce" style={{ top: '10%', right: '15%', animationDelay: '0.2s' }} />
-                        <div className="absolute w-2.5 h-2.5 rounded-full bg-emerald-400 animate-bounce" style={{ bottom: '15%', left: '10%', animationDelay: '0.4s' }} />
-                        <div className="absolute w-2.5 h-2.5 rounded-full bg-indigo-400 animate-bounce" style={{ bottom: '10%', right: '20%', animationDelay: '0.6s' }} />
-                      </div>
-                      <h3 className="text-sm font-bold text-slate-100 mb-2 tracking-widest uppercase flex items-center gap-2">
-                        <Sparkles size={14} className="text-amber-400 animate-pulse" />
-                        Getting Things Ready...
-                      </h3>
-                      <p className="text-[11px] text-slate-400 text-center max-w-sm leading-relaxed">
-                        Scanning your connected data sources to prepare custom relationships and AI suggestions...
-                      </p>
-                    </div>
-                  );
-                }
-                
-                if (activeAgentObj || isInstantSandbox) {
-                  let baseGraphData = activeAgentObj?.graphData;
-                  if (!baseGraphData) {
-                    const defaultNodes: any[] = [];
-                    const defaultEdges: any[] = [];
-                    const defaultSuggestions: Record<string, string[]> = {};
-
-                    if (isInstantSandbox && inlineTableId && inlineTableId.trim()) {
-                      const cleanTbl = inlineTableId.trim();
-                      const shortName = cleanTbl.split(".").pop() || cleanTbl;
-                      defaultNodes.push({
-                        id: shortName,
-                        label: shortName.toUpperCase(),
-                        fullName: cleanTbl,
-                        icon: "table",
-                        type: "table",
-                        description: `Free Form exploration table: ${cleanTbl}. Contains columns, metrics, and records ready for analysis.`
-                      });
-                      if (freeFormSuggestions && freeFormSuggestions.length > 0) {
-                        defaultSuggestions[shortName] = freeFormSuggestions;
-                      } else {
-                        defaultSuggestions[shortName] = [
-                          `Can you give me a summary of the data in the ${shortName} table?`,
-                          `What are the key metrics and columns available in ${shortName}?`,
-                          `Show me the top 10 most recent records from ${shortName}.`
-                        ];
-                      }
-                    }
-
-                    baseGraphData = {
-                      nodes: defaultNodes,
-                      edges: defaultEdges,
-                      nodeSuggestions: defaultSuggestions
-                    };
-                  }
-
-                  // Group conversation history into distinct user turns for per-turn graph lineage inspection
-                  const schemaTurns: { question: string; sysMsgs: any[] }[] = [];
-                  let currentTurnObj: { question: string; sysMsgs: any[] } | null = null;
-                  messages.forEach((m: any) => {
-                    if (m.userMessage && m.userMessage.text) {
-                      currentTurnObj = { question: m.userMessage.text, sysMsgs: m.systemMessage ? [m.systemMessage] : [] };
-                      schemaTurns.push(currentTurnObj);
-                    } else if (m.systemMessage) {
-                      if (currentTurnObj) {
-                        currentTurnObj.sysMsgs.push(m.systemMessage);
-                      } else {
-                        currentTurnObj = { question: "Initial Session Overview", sysMsgs: [m.systemMessage] };
-                        schemaTurns.push(currentTurnObj);
-                      }
-                    }
-                  });
-
-                  // Select which messages to scan for SQL execution based on the active turn filter
-                  // null = Latest Turn (default), -1 = Full Session (All Turns), 0+ = Specific Turn Index
-                  let targetSysMsgs: any[] = [];
-                  if (selectedSchemaTurnIdx === null) {
-                    const lastTurn = schemaTurns[schemaTurns.length - 1];
-                    targetSysMsgs = lastTurn ? lastTurn.sysMsgs : messages.map((m: any) => m.systemMessage).filter(Boolean);
-                  } else if (selectedSchemaTurnIdx === -1) {
-                    targetSysMsgs = messages.map((m: any) => m.systemMessage).filter(Boolean);
-                  } else if (schemaTurns[selectedSchemaTurnIdx]) {
-                    targetSysMsgs = schemaTurns[selectedSchemaTurnIdx].sysMsgs;
-                  } else {
-                    targetSysMsgs = messages.map((m: any) => m.systemMessage).filter(Boolean);
-                  }
-
-                  // Collect SQLs across all messages to discover all tables referenced in the session
-                  const sessionSqls: string[] = [];
-                  const executedSqlStrings: string[] = [];
-                  messages.forEach((m: any) => {
-                    const sys = m.systemMessage;
-                    if (sys) {
-                      const topSql = sys.sqlQuery || sys.query || sys.generatedSql || sys.sql || sys.code || sys.queryText;
-                      if (topSql && typeof topSql === "string") {
-                        sessionSqls.push(topSql.toLowerCase());
-                        executedSqlStrings.push(topSql);
-                      }
-                      for (const k of ["data", "schema", "chart"]) {
-                        const sub = sys[k];
-                        if (sub && typeof sub === "object") {
-                          const sql = sub.sqlQuery || sub.query || sub.generatedSql || sub.sql || sub.code || sub.queryText;
-                          if (sql && typeof sql === "string") {
-                            sessionSqls.push(sql.toLowerCase());
-                            executedSqlStrings.push(sql);
-                          }
-                        }
-                      }
-                      if (Array.isArray(sys.statuses)) {
-                        sys.statuses.forEach((st: any) => {
-                          if (typeof st === "string") sessionSqls.push(st.toLowerCase());
-                        });
-                      }
-                      if (Array.isArray(sys.thoughts)) {
-                        sys.thoughts.forEach((th: any) => {
-                          if (th && typeof th.body === "string") sessionSqls.push(th.body.toLowerCase());
-                        });
-                      }
-                    }
-                  });
-
-                  // Collect target turn SQLs for lineage highlighting
-                  const allSqls: string[] = [];
-                  targetSysMsgs.forEach((sys: any) => {
-                    if (sys) {
-                      const topSql = sys.sqlQuery || sys.query || sys.generatedSql || sys.sql || sys.code || sys.queryText;
-                      if (topSql && typeof topSql === "string") allSqls.push(topSql.toLowerCase());
-                      for (const k of ["data", "schema", "chart"]) {
-                        const sub = sys[k];
-                        if (sub && typeof sub === "object") {
-                          const sql = sub.sqlQuery || sub.query || sub.generatedSql || sub.sql || sub.code || sub.queryText;
-                          if (sql && typeof sql === "string") allSqls.push(sql.toLowerCase());
-                        }
-                      }
-                      if (Array.isArray(sys.statuses)) {
-                        sys.statuses.forEach((st: any) => {
-                          if (typeof st === "string") allSqls.push(st.toLowerCase());
-                        });
-                      }
-                      if (Array.isArray(sys.thoughts)) {
-                        sys.thoughts.forEach((th: any) => {
-                          if (th && typeof th.body === "string") allSqls.push(th.body.toLowerCase());
-                        });
-                      }
-                    }
-                  });
-
-                  // Dynamically inject any table referenced in SQL queries into graphData for non-graph agents / Free Form mode
-                  const tblSet = new Set<string>();
-                  const sqlBlocklist = new Set([
-                    "select", "where", "group", "order", "limit", "unnest", "left", "right", "inner", "outer", "cross", "on", "as", "and", "or", "by",
-                    "contains", "creating", "citing", "using", "showing", "having", "with", "when", "then", "else", "end", "case", "cast", "null",
-                    "not", "exists", "between", "like", "in", "is", "table", "database", "schema", "data", "query", "results", "columns", "records",
-                    "number", "string", "int", "date", "time", "timestamp", "year", "month", "day", "total", "sum", "avg", "min", "max", "count",
-                    "desc", "asc", "distinct", "all", "any", "some", "view", "index", "function", "procedure", "trigger", "constraint", "from", "join",
-                    "additional", "charting", "the", "this", "that", "these", "those", "our", "your", "my", "their", "his", "her", "its", "a", "an",
-                    "every", "each", "both", "either", "neither", "one", "two", "three", "first", "second", "third", "last", "next", "previous",
-                    "above", "below", "over", "under", "among", "within", "without", "about", "against", "during", "before", "after", "since",
-                    "until", "while", "through", "throughout", "into", "onto", "upon", "out", "off", "up", "down", "at", "for", "to", "of",
-                    "nor", "but", "yet", "so", "if", "why", "how", "what", "which", "who", "whom", "whose", "whether", "than", "because",
-                    "although", "though", "unless", "graph", "agent", "source", "sources", "grounding", "information", "details", "summary", "report"
-                  ]);
-                  executedSqlStrings.forEach(sql => {
-                    const matches = sql.matchAll(/(?:from|join|into|update|merge)\s+([`'"[\]]?([a-zA-Z0-9_$-]+(?:\.[a-zA-Z0-9_$-]+)*)[`'"[\]]?)/gi);
-                    for (const m of matches) {
-                      if (m[1]) {
-                        const clean = m[1].replace(/[`'"[\]]/g, "").trim();
-                        if (/^\d/.test(clean) || clean.includes("-")) continue;
-                        const hasDot = clean.includes(".");
-                        const inBackticks = m[0].includes("`");
-                        const isKnownTable = baseGraphData.nodes.some((n: any) => n.id.toLowerCase() === clean.toLowerCase() || n.id.toLowerCase().replace(/_/g, "") === clean.toLowerCase().replace(/_/g, ""));
-                        if ((hasDot || inBackticks || isKnownTable) && clean.length > 2 && !sqlBlocklist.has(clean.toLowerCase())) {
-                          tblSet.add(clean);
-                        }
-                      }
-                    }
-                  });
-
-                  const dynamicNodes = [...(baseGraphData.nodes || [])];
-                  const dynamicEdges = [...(baseGraphData.edges || [])];
-                  const dynamicSuggestions = { ...(baseGraphData.nodeSuggestions || {}) };
-
-                  tblSet.forEach(tbl => {
-                    const shortName = tbl.split(".").pop() || tbl;
-                    const exists = dynamicNodes.some(n => {
-                      const cid = n.id.toLowerCase().replace(/_/g, "").replace(/s$/, "");
-                      const cshort = shortName.toLowerCase().replace(/_/g, "").replace(/s$/, "");
-                      return cid === cshort || cid.includes(cshort) || cshort.includes(cid);
-                    });
-                    if (!exists && shortName.toLowerCase() !== "schema_root") {
-                      dynamicNodes.push({
-                        id: shortName,
-                        label: shortName.toUpperCase(),
-                        fullName: tbl,
-                        icon: "table",
-                        type: "table",
-                        description: `Dynamically queried database table: ${tbl}. Contains columns, metrics, and records analyzed during this session.`
-                      });
-                      dynamicEdges.push({
-                        source: "schema_root",
-                        target: shortName,
-                        label: "QUERIED"
-                      });
-                      dynamicSuggestions[shortName] = [
-                        `Can you give me a summary of the data in the ${shortName} table?`,
-                        `What are the key metrics and columns available in ${shortName}?`,
-                        `Show me the top 10 most recent records from ${shortName}.`
-                      ];
-                    }
-                  });
-
-                  const effectiveGraphData = {
-                    ...baseGraphData,
-                    nodes: dynamicNodes,
-                    edges: dynamicEdges,
-                    nodeSuggestions: dynamicSuggestions
-                  };
-
-                  const queriedNodes: string[] = [];
-                  if (allSqls.length > 0) {
-                    effectiveGraphData.nodes.forEach((node: any) => {
-                      const cleanId = node.id.toLowerCase().replace(/_/g, "").replace(/s$/, "");
-                      const cleanLbl = (node.label || "").toLowerCase().replace(/_/g, "").replace(/s$/, "");
-                      if (allSqls.some(sql => {
-                        const cleanSql = sql.toLowerCase().replace(/_/g, "");
-                        return cleanSql.includes(cleanId) || (cleanLbl && cleanSql.includes(cleanLbl));
-                      })) {
-                        queriedNodes.push(node.id);
-                      }
-                    });
-                  }
-
-                  return (
-                    <div id="schema-drawer-container" className="w-full flex-1 bg-slate-950/40 backdrop-blur-md pt-0 pb-4 px-6 overflow-y-auto flex flex-col">
-                      {/* Per-Turn Graph Lineage Filter Bar */}
-                      {schemaTurns.length > 0 && (
-                        <div className="flex items-center gap-2 mb-3 p-2 bg-slate-900/90 border border-white/10 rounded-2xl overflow-x-auto custom-scrollbar shadow-md shrink-0 select-none animate-fadeIn">
-                          <span className="text-[10.5px] uppercase font-bold tracking-wider text-slate-400 px-2 shrink-0 flex items-center gap-1.5">
-                            💬 Filter Lineage by Turn:
-                          </span>
-                          <button
-                            onClick={() => setSelectedSchemaTurnIdx(null)}
-                            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer select-none shrink-0 border ${
-                              selectedSchemaTurnIdx === null
-                                ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/50 shadow-md scale-[1.02]"
-                                : "bg-white/5 text-slate-400 border-white/10 hover:bg-white/10 hover:text-white"
-                            }`}
-                          >
-                            ⚡ Latest Turn ({schemaTurns.length > 0 ? `Turn ${schemaTurns.length}` : 'Current'})
-                          </button>
-                          <button
-                            onClick={() => setSelectedSchemaTurnIdx(-1)}
-                            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer select-none shrink-0 border ${
-                              selectedSchemaTurnIdx === -1
-                                ? "bg-purple-500/20 text-purple-300 border-purple-500/50 shadow-md scale-[1.02]"
-                                : "bg-white/5 text-slate-400 border-white/10 hover:bg-white/10 hover:text-white"
-                            }`}
-                          >
-                            🌐 Full Session Summary ({schemaTurns.length} Turns)
-                          </button>
-                          {schemaTurns.map((turn, idx) => {
-                            const isSelected = selectedSchemaTurnIdx === idx;
-                            const cleanQ = turn.question.replace(/^#\s*/, "");
-                            return (
-                              <button
-                                key={idx}
-                                onClick={() => setSelectedSchemaTurnIdx(idx)}
-                                className={`px-3 py-1.5 rounded-xl text-xs font-semibold truncate max-w-[220px] transition cursor-pointer select-none shrink-0 border ${
-                                  isSelected
-                                    ? "bg-sky-500/20 text-sky-300 border-sky-500/50 shadow-md scale-[1.02]"
-                                    : "bg-white/5 text-slate-400 border-white/10 hover:bg-white/10 hover:text-white"
-                                }`}
-                                title={turn.question}
-                              >
-                                Turn {idx + 1}: "{cleanQ.length > 22 ? cleanQ.substring(0, 22) + "..." : cleanQ}"
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-                      <GraphVisualizer
-                        graphData={effectiveGraphData}
-                        queriedNodes={queriedNodes}
-                        onSelectSuggestion={(question) => {
-                          setIsSchemaExpanded(false);
-                          setInputText(question);
-                          handleSendMessage(question);
-                        }}
-                        brandPrimaryColor={brandPrimary}
-                        brandLogoSvg={brandLogoSvg}
-                        brandLogoText={brandLogoText}
-                        agentName={selectedAgent}
-                        fetchTablePreview={async (tableName, agentName) => {
-                          const queryParams = new URLSearchParams({
-                            table_name: tableName,
-                            ...(agentName ? { agent_name: agentName } : {})
-                          });
-                          const res = await authenticatedFetch(`/api/preview?${queryParams.toString()}`);
-                          if (!res.ok) throw new Error("Failed to load table data preview");
-                          return await res.json();
-                        }}
-                        isGraphAgent={activeAgentObj?.isGraphAgent || false}
-                      />
-                    </div>
-                  );
-                }
-              }
-              return null;
-            })()}
+            {/* Collapsible Schema Drawer (Code-Split) */}
+            {isSchemaExpanded && (
+              <Suspense fallback={
+                <div className="w-full flex-1 bg-slate-950/40 backdrop-blur-md flex items-center justify-center p-12 min-h-[340px]">
+                  <Loader2 size={28} className="animate-spin text-brand-primary" />
+                </div>
+              }>
+                <SchemaDrawer
+                  activeAgentObj={agents.find(a => a.name === selectedAgent)}
+                  isInstantSandbox={isInstantSandbox}
+                  isSchemaLoading={loadingAgentSchema}
+                  inlineTableId={inlineTableId}
+                  freeFormSuggestions={freeFormSuggestions}
+                  messages={messages}
+                  selectedSchemaTurnIdx={selectedSchemaTurnIdx}
+                  setSelectedSchemaTurnIdx={setSelectedSchemaTurnIdx}
+                  onSelectSuggestion={(question) => {
+                    setIsSchemaExpanded(false);
+                    setInputText(question);
+                    handleSendMessage(question);
+                  }}
+                  brandPrimary={brandPrimary}
+                  brandLogoSvg={brandLogoSvg}
+                  brandLogoText={brandLogoText}
+                  selectedAgent={selectedAgent}
+                />
+              </Suspense>
+            )}
 
             {/* Messages Panel & Input hidden when schema is expanded */}
             {!isSchemaExpanded && (
@@ -4017,13 +2787,14 @@ const App: React.FC = () => {
                               const parsed = {
                                 statuses: msg.systemMessage?.statuses || [],
                                 thoughts: msg.systemMessage?.thoughts || [],
+                                plan: msg.systemMessage?.plan || "",
                                 answer: msg.systemMessage?.answer || "",
                                 insights: msg.systemMessage?.insights || "",
                                 suggestions: msg.systemMessage?.suggestions || []
                               };
                               return (
                                 <>
-                                  <MessageThinkingBlock statuses={parsed.statuses} thoughts={parsed.thoughts} tourStep={tourStep} setTourStep={setTourStep} />
+                                  <MessageThinkingBlock statuses={parsed.statuses} thoughts={parsed.thoughts} plan={parsed.plan} tourStep={tourStep} setTourStep={setTourStep} />
                                   {parsed.answer && (
                                     <div className="max-w-full overflow-x-auto break-words" dangerouslySetInnerHTML={{ __html: marked.parse(formatMarkdown(parsed.answer)) }} />
                                   )}
@@ -4034,11 +2805,13 @@ const App: React.FC = () => {
                                     <SqlWidget data={msg.systemMessage.data} />
                                   )}
                                   {(msg.systemMessage?.chart || msg.systemMessage?.data?.result?.data) && (
-                                    <VisualizerWidget 
-                                      chart={msg.systemMessage?.chart} 
-                                      data={msg.systemMessage?.data} 
-                                      primaryColorHsl={branding?.brands[appActiveBrandKey]?.primaryColor || "217 89% 61%"} 
-                                    />
+                                    <Suspense fallback={<div className="mt-4 p-6 rounded-2xl bg-slate-900/40 border border-white/6 flex items-center justify-center text-xs text-slate-400 gap-2"><Loader2 size={14} className="animate-spin text-brand-primary" /> Loading chart engine...</div>}>
+                                      <VisualizerWidget 
+                                        chart={msg.systemMessage?.chart} 
+                                        data={msg.systemMessage?.data} 
+                                        primaryColorHsl={branding?.brands[appActiveBrandKey]?.primaryColor || "217 89% 61%"} 
+                                      />
+                                    </Suspense>
                                   )}
                                   {parsed.insights && (
                                     <div dangerouslySetInnerHTML={{ __html: marked.parse(formatMarkdown(parsed.insights)) }} />
@@ -4127,6 +2900,7 @@ const App: React.FC = () => {
                         const parsedStreaming = parsedStreamingList[0]?.systemMessage || {
                           statuses: [],
                           thoughts: [],
+                          plan: "",
                           answer: "",
                           insights: "",
                           suggestions: [],
@@ -4137,18 +2911,20 @@ const App: React.FC = () => {
 
                         return (
                           <>
-                            <MessageThinkingBlock statuses={parsedStreaming.statuses} thoughts={parsedStreaming.thoughts} isStreaming={true} tourStep={tourStep} setTourStep={setTourStep} />
+                            <MessageThinkingBlock statuses={parsedStreaming.statuses} thoughts={parsedStreaming.thoughts} plan={parsedStreaming.plan} isStreaming={true} tourStep={tourStep} setTourStep={setTourStep} />
                             {parsedStreaming.answer && (
                               <div className="max-w-full overflow-x-auto break-words" dangerouslySetInnerHTML={{ __html: marked.parse(formatMarkdown(parsedStreaming.answer)) }} />
                             )}
                             {parsedStreaming.schema && <SchemaWidget schema={parsedStreaming.schema} />}
                             {parsedStreaming.data?.generatedSql && <SqlWidget data={parsedStreaming.data} />}
                             {(parsedStreaming.chart || parsedStreaming.data?.result?.data) && (
-                              <VisualizerWidget 
-                                chart={parsedStreaming.chart} 
-                                data={parsedStreaming.data} 
-                                primaryColorHsl={branding?.brands[appActiveBrandKey]?.primaryColor || "217 89% 61%"} 
-                              />
+                              <Suspense fallback={<div className="mt-4 p-6 rounded-2xl bg-slate-900/40 border border-white/6 flex items-center justify-center text-xs text-slate-400 gap-2"><Loader2 size={14} className="animate-spin text-brand-primary" /> Loading chart engine...</div>}>
+                                <VisualizerWidget 
+                                  chart={parsedStreaming.chart} 
+                                  data={parsedStreaming.data} 
+                                  primaryColorHsl={branding?.brands[appActiveBrandKey]?.primaryColor || "217 89% 61%"} 
+                                />
+                              </Suspense>
                             )}
                             {parsedStreaming.insights && (
                               <div className="max-w-full overflow-x-auto break-words" dangerouslySetInnerHTML={{ __html: marked.parse(formatMarkdown(parsedStreaming.insights)) }} />
@@ -4170,14 +2946,20 @@ const App: React.FC = () => {
                   <div className="w-9 h-9 rounded-full bg-white/5 border border-white/6 flex items-center justify-center font-heading font-semibold text-xs shrink-0 select-none">
                     {renderLogoSvg(appActiveBrandKey)}
                   </div>
-                  <div className="flex items-center gap-3 py-3.5 px-5 bg-white/2 border border-white/6 rounded-2xl rounded-tl-sm select-none shadow-md">
+                  <div className={`flex items-center gap-3 py-3.5 px-5 rounded-2xl rounded-tl-sm select-none shadow-md border ${chatMode === "deep_dive" ? "bg-purple-950/20 border-purple-500/20" : "bg-white/2 border-white/6"}`}>
                     <div className="relative w-5 h-5 flex items-center justify-center">
-                      <svg viewBox="0 0 24 24" className="w-full h-full text-sky-400 fill-current animate-spin" style={{ animationDuration: '3s' }}>
-                        <path d="M12,3 C12,7.97 16.03,12 21,12 C16.03,12 12,16.03 12,21 C12,16.03 7.97,12 3,12 C7.97,12 12,7.97 12,3 Z" />
-                      </svg>
-                      <div className="absolute inset-0 bg-sky-400/20 rounded-full blur-md animate-pulse" />
+                      {chatMode === "deep_dive" ? (
+                        <Compass className="w-5 h-5 text-purple-400 animate-spin" style={{ animationDuration: '4s' }} />
+                      ) : (
+                        <svg viewBox="0 0 24 24" className="w-full h-full text-sky-400 fill-current animate-spin" style={{ animationDuration: '3s' }}>
+                          <path d="M12,3 C12,7.97 16.03,12 21,12 C16.03,12 12,16.03 12,21 C12,16.03 7.97,12 3,12 C7.97,12 12,7.97 12,3 Z" />
+                        </svg>
+                      )}
+                      <div className={`absolute inset-0 rounded-full blur-md animate-pulse ${chatMode === "deep_dive" ? "bg-purple-400/30" : "bg-sky-400/20"}`} />
                     </div>
-                    <span className="text-xs font-semibold text-slate-300 animate-pulse">Agent is thinking...</span>
+                    <span className={`text-xs font-semibold animate-pulse ${chatMode === "deep_dive" ? "text-purple-300" : "text-slate-300"}`}>
+                      {chatMode === "deep_dive" ? "Deep Dive autonomous investigation in progress (3-5 min)..." : chatMode === "thinking" ? "Deep reasoning in progress..." : "Agent is thinking..."}
+                    </span>
                   </div>
                 </div>
               )}
@@ -4216,13 +2998,21 @@ const App: React.FC = () => {
                       }}
                       className={`flex items-center gap-1.5 px-3 py-1.5 bg-white/3 hover:bg-white/6 border border-white/6 rounded-lg text-xs font-semibold text-slate-300 transition cursor-pointer select-none border-none ${(tourStep === 11 || tourStep === 15) ? 'tour-highlight' : ''}`}
                     >
-                      <Sparkles size={12} className={chatMode === "thinking" ? "text-sky-400 fill-sky-400/20 animate-pulse" : "text-slate-400"} />
-                      <span>{chatMode === "thinking" ? "Thinking Mode" : "Fast Mode"}</span>
+                      {chatMode === "deep_dive" ? (
+                        <Compass size={12} className="text-purple-400 animate-pulse" />
+                      ) : chatMode === "thinking" ? (
+                        <Sparkles size={12} className="text-sky-400 fill-sky-400/20 animate-pulse" />
+                      ) : (
+                        <Sparkles size={12} className="text-slate-400" />
+                      )}
+                      <span>
+                        {chatMode === "deep_dive" ? "Deep Dive" : chatMode === "thinking" ? "Thinking Mode" : "Fast Mode"}
+                      </span>
                       <ChevronDown size={12} className="text-slate-400" />
                     </button>
                     
                     {showChatModeDropdown && (
-                      <div className={`absolute bottom-full left-0 mb-2 w-64 bg-slate-950/95 border border-white/8 rounded-xl shadow-xl overflow-hidden backdrop-blur-md animate-slideUp ${tourStep > 0 ? 'z-[2000]' : 'z-50'}`}>
+                      <div className={`absolute bottom-full left-0 mb-2 w-72 bg-slate-950/95 border border-white/8 rounded-xl shadow-xl overflow-hidden backdrop-blur-md animate-slideUp ${tourStep > 0 ? 'z-[2000]' : 'z-50'}`}>
                         <button
                           onClick={() => {
                             setChatMode("fast");
@@ -4234,7 +3024,7 @@ const App: React.FC = () => {
                           <span className="text-xs font-bold text-slate-100 flex items-center gap-1.5">
                             Fast <span className="text-[9px] font-semibold text-emerald-400 bg-emerald-400/10 px-1.5 py-0.5 rounded-full">GA</span>
                           </span>
-                          <span className="text-[10px] text-slate-400 leading-normal">Best for most standard analytical questions. Fast answers.</span>
+                          <span className="text-[10px] text-slate-400 leading-normal">Best for standard analytical queries with fast, immediate responses.</span>
                         </button>
                         <div className="h-[1px] bg-white/4" />
                         <button
@@ -4248,7 +3038,21 @@ const App: React.FC = () => {
                           <span className="text-xs font-bold text-slate-100 flex items-center gap-1.5">
                             Thinking <span className="text-[9px] font-semibold text-sky-400 bg-sky-400/10 px-1.5 py-0.5 rounded-full">Preview</span>
                           </span>
-                          <span className="text-[10px] text-slate-400 leading-normal">Deep reasoning. Best for complex logic, forecasting, or multiple steps.</span>
+                          <span className="text-[10px] text-slate-400 leading-normal">Deep reasoning. Best for complex logic, forecasting, or multi-step analysis.</span>
+                        </button>
+                        <div className="h-[1px] bg-white/4" />
+                        <button
+                          onClick={() => {
+                            setChatMode("deep_dive");
+                            setShowChatModeDropdown(false);
+                            if (tourStep === 15) setTourStep(conversations.length === 0 ? 17 : 16);
+                          }}
+                          className={`w-full px-4 py-3 text-left hover:bg-white/4 transition flex flex-col gap-0.5 cursor-pointer border-none bg-transparent ${chatMode === "deep_dive" ? "bg-white/2" : ""}`}
+                        >
+                          <span className="text-xs font-bold text-slate-100 flex items-center gap-1.5">
+                            Deep Dive <span className="text-[9px] font-semibold text-purple-400 bg-purple-400/10 px-1.5 py-0.5 rounded-full">Private Preview</span>
+                          </span>
+                          <span className="text-[10px] text-slate-400 leading-normal">Autonomous research planning, multi-step sub-investigations, and exhaustive synthesis (3-5 min).</span>
                         </button>
                       </div>
                     )}
@@ -4682,20 +3486,28 @@ const App: React.FC = () => {
         )}
       </main>
 
-      <RightPanel 
-        isOpen={isRightPanelOpen} 
-        onClose={() => setIsRightPanelOpen(false)} 
-        conversationName={selectedConvo || (inlineTableId ? `free_form_${inlineTableId}` : "free_form_session")} 
-        messagesLength={messages.length}
-      />
+      <Suspense fallback={null}>
+        {isRightPanelOpen && (
+          <RightPanel 
+            isOpen={isRightPanelOpen} 
+            onClose={() => setIsRightPanelOpen(false)} 
+            conversationName={selectedConvo || (inlineTableId ? `free_form_${inlineTableId}` : "free_form_session")} 
+            messagesLength={messages.length}
+          />
+        )}
+      </Suspense>
 
       {/* Reference Architecture Modal overlay */}
-      <ArchitectureModal 
-        key={isArchModalOpen ? "open" : "closed"}
-        isOpen={isArchModalOpen} 
-        onClose={() => setIsArchModalOpen(false)} 
-        isGraphAgent={agents.find(a => a.name === selectedAgent)?.isGraphAgent || false}
-      />
+      <Suspense fallback={null}>
+        {isArchModalOpen && (
+          <ArchitectureModal 
+            key={isArchModalOpen ? "open" : "closed"}
+            isOpen={isArchModalOpen} 
+            onClose={() => setIsArchModalOpen(false)} 
+            isGraphAgent={agents.find(a => a.name === selectedAgent)?.isGraphAgent || false}
+          />
+        )}
+      </Suspense>
 
       {/* Global Glassmorphic Loading Overlay */}
       {(isCreatingConvo || deletingConvoName) && (

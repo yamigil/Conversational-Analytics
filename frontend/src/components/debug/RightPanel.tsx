@@ -15,6 +15,23 @@ interface TraceSpan {
   response_payload?: Record<string, any>;
 }
 
+interface TokenUsage {
+  prompt_tokens: number;
+  completion_tokens: number;
+  thinking_tokens: number;
+  cached_tokens: number;
+  total_tokens: number;
+  estimated_cost_usd: number;
+}
+
+interface ObservabilityInfo {
+  source: "bigquery_agent_analytics" | "live_sse_bq_job" | "live_sse_phase" | string;
+  bq_agent_analytics_enabled: boolean;
+  bq_agent_analytics_table?: string | null;
+  ttft_ms?: number | null;
+  token_usage?: TokenUsage | null;
+}
+
 interface TraceTurn {
   turn_index: number;
   question: string;
@@ -23,12 +40,18 @@ interface TraceTurn {
   bytes_billed: number;
   tables_referenced: string[];
   latency_ms?: number;
+  ttft_ms?: number | null;
   llm_latency_ms?: number;
   tool_latency_ms?: number;
+  telemetry_source?: string;
+  thinking_mode?: string;
+  api_request?: Record<string, any>;
 }
 
 interface TraceSessionData {
   conversation_name: string;
+  agent_name?: string | null;
+  observability?: ObservabilityInfo;
   spans: TraceSpan[];
   turns?: TraceTurn[];
 }
@@ -44,8 +67,33 @@ export const RightPanel: React.FC<RightPanelProps> = ({ isOpen, onClose, convers
   const [traceData, setTraceData] = useState<TraceSessionData | null>(null);
   const [loading, setLoading] = useState(false);
   const [isExpandedWidth, setIsExpandedWidth] = useState(false);
-  const [selectedFlowNode, setSelectedFlowNode] = useState<string>("gemini_engine");
+  const [selectedFlowNode, setSelectedFlowNode] = useState<string>("ca_engine");
   const [selectedTurnIndex, setSelectedTurnIndex] = useState<number | null>(null);
+  const [enablingObs, setEnablingObs] = useState(false);
+  const [obsBannerMsg, setObsBannerMsg] = useState<string | null>(null);
+
+  const handleEnableCloudObservability = async () => {
+    setEnablingObs(true);
+    setObsBannerMsg(null);
+    try {
+      const res = await authenticatedFetch("/api/telemetry/observability", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ telemetry_enabled: true, bqaa_enabled: true, data_source_type: "BIGQUERY" }),
+      });
+      if (res.ok) {
+        setObsBannerMsg("Cloud Observability & BigQuery Agent Analytics enabled for this project.");
+        fetchTrace();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setObsBannerMsg(err.detail || "Could not update observability settings (check IAM permissions).");
+      }
+    } catch {
+      setObsBannerMsg("Network error while updating AgentOps Observability.");
+    } finally {
+      setEnablingObs(false);
+    }
+  };
 
   const fetchTrace = async () => {
     if (!conversationName) return;
@@ -153,6 +201,14 @@ export const RightPanel: React.FC<RightPanelProps> = ({ isOpen, onClose, convers
                   : (llmLatencyMs + toolLatencyMs));
 
             const totalSlaFormatted = totalTurnLatencyMs >= 1000 ? `${(totalTurnLatencyMs / 1000).toFixed(2)}s` : `${totalTurnLatencyMs} ms`;
+            const obs = traceData.observability;
+            const ttftMs = activeTurn?.ttft_ms ?? obs?.ttft_ms ?? null;
+            const tokenUsage = obs?.token_usage || null;
+            const sourceLabel = obs?.source === "bigquery_agent_analytics"
+              ? "Native BQ Agent Analytics"
+              : obs?.source === "live_sse_bq_job"
+                ? "Live SSE + BigQuery Job Timing"
+                : "Live SSE Phase Timing";
 
             const flowNodes = [
               {
@@ -176,19 +232,23 @@ export const RightPanel: React.FC<RightPanelProps> = ({ isOpen, onClose, convers
               {
                 id: "ca_engine",
                 label: "🧠 Conversational Analytics Engine",
-                sub: "Gemini 2.5 & Reasoning",
+                sub: (activeTurn?.thinking_mode || activeTurn?.api_request?.thinking_mode || spanLlm?.metadata?.thinking_mode)
+                  ? `Gemini 2.5 (${activeTurn?.thinking_mode || activeTurn?.api_request?.thinking_mode || spanLlm?.metadata?.thinking_mode})`
+                  : "Gemini 2.5 & Reasoning",
                 icon: <Cpu size={22} className="text-emerald-400" />,
                 time: `${llmLatencyMs} ms`,
                 color: "border-emerald-500/50 bg-emerald-500/15 text-emerald-300",
-                input: {
-                  turn_selected: activeTurn ? `Turn ${activeTurn.turn_index}` : "Full Session Summary",
-                  user_question: activeTurn ? activeTurn.question : "Session Summary",
-                  conversation_name: traceData.conversation_name,
-                  active_tables: activeTurn ? (activeTurn.tables_referenced.length > 0 ? activeTurn.tables_referenced : (spanSchema?.metadata?.tables_referenced || ["Dynamic Agent Context"])) : (spanSchema?.metadata?.tables_referenced || ["Dynamic Agent Context"]),
-                  temperature: 0.2,
-                  top_p: 0.95,
-                  system_instruction: spanLlm?.request_payload?.system_instruction || "The agent has access to BigQuery tables to answer analytics questions."
-                },
+                input: (activeTurn?.api_request || spanLlm?.request_payload?.endpoint) 
+                  ? (activeTurn?.api_request || spanLlm?.request_payload) 
+                  : (activeTurn?.api_request || spanLlm?.request_payload || {
+                      turn_selected: activeTurn ? `Turn ${activeTurn.turn_index}` : "Full Session Summary",
+                      user_question: activeTurn ? activeTurn.question : "Session Summary",
+                      conversation_name: traceData.conversation_name,
+                      active_tables: activeTurn ? (activeTurn.tables_referenced.length > 0 ? activeTurn.tables_referenced : (spanSchema?.metadata?.tables_referenced || ["Dynamic Agent Context"])) : (spanSchema?.metadata?.tables_referenced || ["Dynamic Agent Context"]),
+                      temperature: 0.2,
+                      top_p: 0.95,
+                      system_instruction: spanLlm?.request_payload?.system_instruction || "The agent has access to BigQuery tables to answer analytics questions."
+                    }),
                 output: {
                   turn_selected: activeTurn ? `Turn ${activeTurn.turn_index}` : "Full Session Summary",
                   sql_generated: activeTurn ? (activeTurn.executed_sqls[activeTurn.executed_sqls.length - 1] || "No SQL generated in this turn") : (spanLlm?.response_payload?.sql_generated || "No SQL generated"),
@@ -259,6 +319,70 @@ export const RightPanel: React.FC<RightPanelProps> = ({ isOpen, onClose, convers
                   </div>
                 )}
 
+                {/* Native Cloud Observability & Token Telemetry Bar */}
+                <div className="p-3 bg-slate-900/80 border border-white/10 rounded-2xl flex flex-col gap-2.5 shadow-md">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className={`text-[10px] font-mono font-bold px-2.5 py-0.5 rounded-full border ${
+                        obs?.source === "bigquery_agent_analytics"
+                          ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
+                          : "bg-sky-500/15 text-sky-300 border-sky-500/40"
+                      }`}>
+                        📡 {sourceLabel}
+                      </span>
+                      {ttftMs !== null && ttftMs > 0 && (
+                        <span className="text-[10px] font-mono text-amber-300 bg-amber-500/15 px-2 py-0.5 rounded-full border border-amber-500/30">
+                          ⚡ TTFT: {ttftMs >= 1000 ? `${(ttftMs / 1000).toFixed(2)}s` : `${ttftMs} ms`}
+                        </span>
+                      )}
+                      {obs?.bq_agent_analytics_enabled && obs?.bq_agent_analytics_table && (
+                        <span className="text-[10px] font-mono text-slate-400 truncate max-w-[240px]" title={obs.bq_agent_analytics_table}>
+                          BQAA: {obs.bq_agent_analytics_table}
+                        </span>
+                      )}
+                    </div>
+                    {!obs?.bq_agent_analytics_enabled && (
+                      <button
+                        onClick={handleEnableCloudObservability}
+                        disabled={enablingObs}
+                        className="text-[10px] font-semibold px-2.5 py-1 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 border border-indigo-500/40 transition cursor-pointer disabled:opacity-50"
+                        title="Calls setAgentOpsObservability to enable native Cloud Observability & BigQuery Agent Analytics"
+                      >
+                        {enablingObs ? "Enabling..." : "Enable AgentOps Observability"}
+                      </button>
+                    )}
+                  </div>
+                  {obsBannerMsg && (
+                    <div className="text-[11px] text-sky-300 bg-sky-500/10 border border-sky-500/25 rounded-lg px-2.5 py-1.5">
+                      {obsBannerMsg}
+                    </div>
+                  )}
+                  {tokenUsage && tokenUsage.total_tokens > 0 && (
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1 border-t border-white/10">
+                      <div className="bg-black/40 rounded-lg px-2.5 py-1.5 border border-white/5">
+                        <div className="text-[9.5px] uppercase text-slate-400 font-semibold">Prompt</div>
+                        <div className="text-xs font-mono font-bold text-sky-300">{tokenUsage.prompt_tokens.toLocaleString()}</div>
+                      </div>
+                      <div className="bg-black/40 rounded-lg px-2.5 py-1.5 border border-white/5">
+                        <div className="text-[9.5px] uppercase text-slate-400 font-semibold">Completion</div>
+                        <div className="text-xs font-mono font-bold text-emerald-300">{tokenUsage.completion_tokens.toLocaleString()}</div>
+                      </div>
+                      <div className="bg-black/40 rounded-lg px-2.5 py-1.5 border border-white/5">
+                        <div className="text-[9.5px] uppercase text-slate-400 font-semibold">Thinking</div>
+                        <div className="text-xs font-mono font-bold text-purple-300">{tokenUsage.thinking_tokens.toLocaleString()}</div>
+                      </div>
+                      <div className="bg-black/40 rounded-lg px-2.5 py-1.5 border border-white/5">
+                        <div className="text-[9.5px] uppercase text-slate-400 font-semibold">Total Tokens</div>
+                        <div className="text-xs font-mono font-bold text-white">{tokenUsage.total_tokens.toLocaleString()}</div>
+                      </div>
+                      <div className="bg-black/40 rounded-lg px-2.5 py-1.5 border border-white/5">
+                        <div className="text-[9.5px] uppercase text-slate-400 font-semibold">Est. Cost</div>
+                        <div className="text-xs font-mono font-bold text-amber-300">${tokenUsage.estimated_cost_usd.toFixed(4)}</div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 {/* Visual Architecture Flowchart */}
                 <div className="p-4 bg-slate-900/90 border border-white/10 rounded-2xl flex flex-col gap-3 shadow-xl">
                   <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
@@ -318,9 +442,22 @@ export const RightPanel: React.FC<RightPanelProps> = ({ isOpen, onClose, convers
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     <div className="flex flex-col gap-1.5 bg-slate-950/90 p-3 rounded-xl border border-white/10 shadow-inner">
-                      <span className="text-[10.5px] uppercase tracking-wider font-sans font-bold text-sky-400 flex items-center gap-1.5">
-                        📥 Raw Input Payload / Calling Arguments
-                      </span>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10.5px] uppercase tracking-wider font-sans font-bold text-sky-400 flex items-center gap-1.5">
+                          📥 Raw Input Payload / Calling Arguments
+                        </span>
+                        {activeNodeObj.id === "ca_engine" && (
+                          <span className={`text-[9.5px] font-mono px-2 py-0.5 rounded font-bold border ${
+                            (activeTurn?.thinking_mode || activeTurn?.api_request?.thinking_mode || spanLlm?.metadata?.thinking_mode) === "DEEP_DIVE"
+                              ? "bg-purple-500/20 text-purple-300 border-purple-500/40"
+                              : (activeTurn?.thinking_mode || activeTurn?.api_request?.thinking_mode || spanLlm?.metadata?.thinking_mode) === "THINKING"
+                                ? "bg-sky-500/20 text-sky-300 border-sky-500/40"
+                                : "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                          }`}>
+                            thinkingMode: {activeTurn?.thinking_mode || activeTurn?.api_request?.thinking_mode || spanLlm?.metadata?.thinking_mode || "FAST"}
+                          </span>
+                        )}
+                      </div>
                       <pre className="p-2.5 bg-black/70 rounded-lg border border-white/10 text-sky-300/90 text-[10.5px] overflow-x-auto overflow-y-auto max-h-72 custom-scrollbar whitespace-pre-wrap leading-relaxed font-mono">
                         {JSON.stringify(activeNodeObj.input, null, 2)}
                       </pre>
